@@ -1,0 +1,1043 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write project files
+        run: |
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Pary"
+          include(":app")
+          EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.0" apply false
+          }
+          EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.pary"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.pary"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application android:label="Мои пары">
+                  <receiver
+                      android:name=".PairsWidget"
+                      android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+
+          </manifest>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Schedule.kt')"
+          cat > 'app/src/main/java/com/example/pary/Schedule.kt' <<'EOF'
+          package com.example.pary
+
+          import java.time.DayOfWeek
+          import java.time.LocalDate
+          import java.time.LocalDateTime
+          import java.time.temporal.ChronoUnit
+          import java.time.temporal.TemporalAdjusters
+
+          // ===== НАСТРОЙКА ЧЕРЕДОВАНИЯ НЕДЕЛЬ =====
+          // Неделя, в которую попадает эта дата, — числитель (true) или знаменатель (false).
+          // Поправь, если у тебя наоборот. Дальше недели чередуются сами.
+          val ANCHOR_DATE: LocalDate = LocalDate.of(2026, 12, 7)
+          const val ANCHOR_IS_NUMERATOR = true
+
+          // wk: 'n' — числитель, 'd' — знаменатель, 'a' — каждую неделю
+          // day: 1 = Пн ... 6 = Сб, 0 = Вс
+          data class Cls(
+              val day: Int, val start: String, val end: String,
+              val title: String, val room: String, val wk: Char
+          ) {
+              val startMin get() = toMin(start)
+              val endMin get() = toMin(end)
+          }
+
+          fun toMin(s: String): Int {
+              val p = s.split(":")
+              return p[0].toInt() * 60 + p[1].toInt()
+          }
+
+          private val T = mapOf(
+              1 to ("08:30" to "09:50"), 2 to ("10:00" to "11:20"), 3 to ("11:50" to "13:10"),
+              4 to ("13:20" to "14:40"), 5 to ("15:00" to "16:20"), 6 to ("16:30" to "17:50")
+          )
+
+          private val RUD = "МДК.02.02 Программирование микроконтроллеров" to "Рудых А.Н. А308"
+          private val VOR = "МДК.02.03 Разработка прикладных приложений" to "Воробьев К.А. А200"
+          private val ZHA = "Безопасность жизнедеятельности" to "Жаров И.М. А110"
+          private val PHI = "Основы философии" to "Удольская О.В. А207"
+          private val MET = "Метрология и электротехнические измерения" to "Белобородов В.Г. А013"
+          private val MPS = "МДК.02.01 Микропроцессорные системы" to "Замарацких Д.А. А308"
+          private val RUS = "Русский язык и культура речи" to "Бутузова В.И. А201"
+          private val ENG = "Иностранный язык в профессиональной деятельности" to "Сурова Л.А. П-204"
+          private val ENG4 = "Иностранный язык в профессиональной деятельности" to "Сурова Л.А. А410"
+          private val DB = "Базы данных" to "Саженко Т.В. А309"
+          private val PE = "Физическая культура" to "Моисеев В.С. адм"
+          private val CIF = "МДК.01.02 Разработка и прототипирование цифровых систем" to "Замарацких Д.А. А308"
+
+          // c(день, номер пары, неделя, предмет)
+          private fun c(day: Int, slot: Int, wk: Char, s: Pair<String, String>) =
+              Cls(day, T[slot]!!.first, T[slot]!!.second, s.first, s.second, wk)
+
+          val CLASSES = listOf(
+              c(1, 2, 'n', RUD), c(1, 2, 'd', RUD), c(1, 3, 'n', VOR), c(1, 3, 'd', RUD), c(1, 4, 'd', ZHA), c(1, 5, 'n', RUD),
+              c(2, 1, 'n', VOR), c(2, 2, 'n', PHI), c(2, 3, 'n', MET), c(2, 3, 'd', MPS), c(2, 4, 'd', VOR), c(2, 5, 'd', RUS), c(2, 6, 'd', ZHA),
+              c(3, 1, 'd', RUD), c(3, 2, 'n', ENG), c(3, 2, 'd', DB), c(3, 3, 'n', CIF), c(3, 4, 'n', MPS), c(3, 5, 'n', VOR),
+              c(4, 1, 'n', VOR), c(4, 1, 'd', PE), c(4, 2, 'n', DB), c(4, 2, 'd', PHI), c(4, 3, 'n', ENG4), c(4, 4, 'n', VOR),
+              c(5, 1, 'n', PE), c(5, 1, 'd', MPS), c(5, 2, 'n', ZHA), c(5, 2, 'd', MET), c(5, 3, 'n', RUS), c(5, 4, 'n', MPS),
+              c(6, 1, 'n', MPS), c(6, 1, 'd', CIF), c(6, 2, 'n', MPS), c(6, 2, 'd', CIF), c(6, 3, 'n', CIF)
+          )
+
+          fun isNumerator(d: LocalDate): Boolean {
+              val m = d.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+              val a = ANCHOR_DATE.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+              val same = Math.floorMod(ChronoUnit.WEEKS.between(a, m), 2L) == 0L
+              return if (same) ANCHOR_IS_NUMERATOR else !ANCHOR_IS_NUMERATOR
+          }
+
+          fun classesFor(d: LocalDate): List<Cls> {
+              val dow = d.dayOfWeek.value % 7
+              val w = if (isNumerator(d)) 'n' else 'd'
+              return CLASSES.filter { it.day == dow && (it.wk == 'a' || it.wk == w) }.sortedBy { it.start }
+          }
+
+          class DayState(
+              val current: Cls?, val next: Cls?,
+              val later: Cls?, val laterDate: LocalDate?,
+              val today: List<Cls>
+          )
+
+          fun stateAt(now: LocalDateTime): DayState {
+              val today = now.toLocalDate()
+              val list = classesFor(today)
+              val cm = now.hour * 60 + now.minute
+              val cur = list.firstOrNull { it.startMin <= cm && cm < it.endMin }
+              val nx = list.firstOrNull { it.startMin > cm }
+              var later: Cls? = null
+              var ld: LocalDate? = null
+              if (nx == null) {
+                  for (k in 1..7) {
+                      val d = today.plusDays(k.toLong())
+                      val l = classesFor(d)
+                      if (l.isNotEmpty()) { later = l[0]; ld = d; break }
+                  }
+              }
+              return DayState(cur, nx, later, ld, list)
+          }
+
+          // Короткое название для списка (чтобы влезало в одну строку)
+          fun shortTitle(t: String): String {
+              val s = t.replace(Regex("^МДК\\.\\d+\\.\\d+ "), "")
+              return when (s) {
+                  "Иностранный язык в профессиональной деятельности" -> "Иностранный язык (проф.)"
+                  "Метрология и электротехнические измерения" -> "Метрология и эл. измерения"
+                  "Разработка и прототипирование цифровых систем" -> "Прототипирование цифровых систем"
+                  else -> s
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Weather.kt')"
+          cat > 'app/src/main/java/com/example/pary/Weather.kt' <<'EOF'
+          package com.example.pary
+
+          import android.content.Context
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+
+          // ===== НАСТРОЙКА ПОГОДЫ =====
+          // Впиши свой город (как называется на карте). Координаты найдутся сами.
+          const val CITY = "Иркутск"
+
+          object Weather {
+              private const val PREFS = "weather"
+              private const val MAX_AGE = 20 * 60_000L
+
+              class Info(val temp: Int, val code: Int)
+
+              fun cached(ctx: Context): Info? {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  if (!p.contains("code")) return null
+                  return Info(Math.round(p.getFloat("t", 0f)), p.getInt("code", 0))
+              }
+
+              fun isFresh(ctx: Context): Boolean {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return System.currentTimeMillis() - p.getLong("ts", 0L) < MAX_AGE
+              }
+
+              private fun get(url: String): String {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 8000
+                  c.readTimeout = 8000
+                  try {
+                      return c.inputStream.bufferedReader().use { it.readText() }
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+
+              // Вызывать НЕ из главного потока. true — данные обновились.
+              fun refresh(ctx: Context): Boolean {
+                  return try {
+                      val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      if (p.getString("city", "") != CITY || !p.contains("lat")) {
+                          val g = JSONObject(
+                              get(
+                                  "https://geocoding-api.open-meteo.com/v1/search?name=" +
+                                      URLEncoder.encode(CITY, "UTF-8") + "&count=1&language=ru"
+                              )
+                          ).getJSONArray("results").getJSONObject(0)
+                          p.edit()
+                              .putString("city", CITY)
+                              .putFloat("lat", g.getDouble("latitude").toFloat())
+                              .putFloat("lon", g.getDouble("longitude").toFloat())
+                              .apply()
+                      }
+                      val lat = p.getFloat("lat", 0f)
+                      val lon = p.getFloat("lon", 0f)
+                      val cur = JSONObject(
+                          get(
+                              "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+                                  "&current=temperature_2m,weather_code&timezone=auto"
+                          )
+                      ).getJSONObject("current")
+                      p.edit()
+                          .putFloat("t", cur.getDouble("temperature_2m").toFloat())
+                          .putInt("code", cur.getInt("weather_code"))
+                          .putLong("ts", System.currentTimeMillis())
+                          .apply()
+                      true
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+
+              // WMO-код -> (иконка, текст)
+              fun describe(code: Int): Pair<String, String> = when (code) {
+                  0 -> "☀️" to "Ясно"
+                  1 -> "🌤️" to "Малооблачно"
+                  2 -> "⛅" to "Облачно"
+                  3 -> "☁️" to "Пасмурно"
+                  45, 48 -> "🌫️" to "Туман"
+                  51, 53, 55, 56, 57 -> "🌦️" to "Морось"
+                  61, 63, 65, 66, 67 -> "🌧️" to "Дождь"
+                  71, 73, 75, 77 -> "🌨️" to "Снег"
+                  80, 81, 82 -> "🌧️" to "Ливень"
+                  85, 86 -> "❄️" to "Снегопад"
+                  95, 96, 99 -> "⛈️" to "Гроза"
+                  else -> "🌡️" to "—"
+              }
+
+              fun temp(t: Int): String = (if (t < 0) "−${-t}" else "$t") + "°C"
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/PairsWidget.kt')"
+          cat > 'app/src/main/java/com/example/pary/PairsWidget.kt' <<'EOF'
+          package com.example.pary
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.view.View
+          import android.widget.RemoteViews
+          import java.time.LocalDate
+          import java.time.LocalDateTime
+
+          class PairsWidget : AppWidgetProvider() {
+
+              override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+                  for (id in ids) mgr.updateAppWidget(id, build(ctx))
+                  schedule(ctx)
+
+                  // Погода: подгружаем в фоне не чаще раза в ~20 минут
+                  if (!Weather.isFresh(ctx)) {
+                      val pr = goAsync()
+                      Thread {
+                          try {
+                              if (Weather.refresh(ctx)) {
+                                  val m = AppWidgetManager.getInstance(ctx)
+                                  val all = m.getAppWidgetIds(ComponentName(ctx, PairsWidget::class.java))
+                                  for (id in all) m.updateAppWidget(id, build(ctx))
+                              }
+                          } finally {
+                              pr?.finish()
+                          }
+                      }.start()
+                  }
+              }
+
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  super.onReceive(ctx, intent)
+                  if (intent.action == ACTION_REFRESH) {
+                      val mgr = AppWidgetManager.getInstance(ctx)
+                      val ids = mgr.getAppWidgetIds(ComponentName(ctx, PairsWidget::class.java))
+                      onUpdate(ctx, mgr, ids)
+                  }
+              }
+
+              override fun onDisabled(ctx: Context) {
+                  ctx.getSystemService(AlarmManager::class.java).cancel(refreshIntent(ctx))
+              }
+
+              companion object {
+                  const val ACTION_REFRESH = "com.example.pary.REFRESH"
+                  private const val ROWS = 5
+
+                  private val ACC = listOf(
+                      "В воскресенье", "В понедельник", "Во вторник", "В среду",
+                      "В четверг", "В пятницу", "В субботу"
+                  )
+
+                  private val ROW = intArrayOf(
+                      R.id.row0,
+                      R.id.row1,
+                      R.id.row2,
+                      R.id.row3,
+                      R.id.row4
+                  )
+                  private val START = intArrayOf(
+                      R.id.start0,
+                      R.id.start1,
+                      R.id.start2,
+                      R.id.start3,
+                      R.id.start4
+                  )
+                  private val END = intArrayOf(
+                      R.id.end0,
+                      R.id.end1,
+                      R.id.end2,
+                      R.id.end3,
+                      R.id.end4
+                  )
+                  private val TITLE = intArrayOf(
+                      R.id.title0,
+                      R.id.title1,
+                      R.id.title2,
+                      R.id.title3,
+                      R.id.title4
+                  )
+                  private val ROOM = intArrayOf(
+                      R.id.room0,
+                      R.id.room1,
+                      R.id.room2,
+                      R.id.room3,
+                      R.id.room4
+                  )
+
+                  private val C_MAIN = Color.WHITE
+                  private val C_SUB = 0xB3FFFFFF.toInt()
+                  private val C_DIM = 0x66FFFFFF.toInt()
+                  private val C_DIM2 = 0x44FFFFFF.toInt()
+
+                  private fun refreshIntent(ctx: Context): PendingIntent {
+                      val i = Intent(ctx, PairsWidget::class.java).setAction(ACTION_REFRESH)
+                      return PendingIntent.getBroadcast(
+                          ctx, 0, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                  }
+
+                  // Обновление раз в ~10 минут (точные будильники не нужны)
+                  private fun schedule(ctx: Context) {
+                      ctx.getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
+                          AlarmManager.RTC, System.currentTimeMillis() + 10 * 60_000L, refreshIntent(ctx)
+                      )
+                  }
+
+                  private fun plural(n: Int, f: Array<String>): String {
+                      val a = n % 10
+                      val b = n % 100
+                      return if (a == 1 && b != 11) f[0]
+                      else if (a in 2..4 && (b < 10 || b >= 20)) f[1] else f[2]
+                  }
+
+                  private fun build(ctx: Context): RemoteViews {
+                      val rv = RemoteViews(ctx.packageName, R.layout.widget)
+                      val now = LocalDateTime.now()
+                      val cm = now.hour * 60 + now.minute
+                      val today = now.toLocalDate()
+
+                      // ---- погода ----
+                      val w = Weather.cached(ctx)
+                      if (w != null) {
+                          val d = Weather.describe(w.code)
+                          rv.setTextViewText(R.id.wIcon, d.first)
+                          rv.setTextViewText(R.id.wText, d.second + "  " + Weather.temp(w.temp))
+                      } else {
+                          rv.setTextViewText(R.id.wIcon, "🌡️")
+                          rv.setTextViewText(R.id.wText, "Загрузка…")
+                      }
+
+                      // ---- какой день показываем ----
+                      // Сегодня, пока не кончились пары; потом — ближайший день с парами
+                      var day: LocalDate = today
+                      var list = classesFor(today)
+                      if (list.isEmpty() || list.all { it.endMin <= cm }) {
+                          for (k in 1..7) {
+                              val d = today.plusDays(k.toLong())
+                              val l = classesFor(d)
+                              if (l.isNotEmpty()) { day = d; list = l; break }
+                          }
+                      }
+                      val isToday = day == today
+                      list = list.take(ROWS)
+
+                      val label = when {
+                          isToday -> "Сегодня"
+                          day == today.plusDays(1) -> "Завтра"
+                          else -> ACC[day.dayOfWeek.value % 7]
+                      }
+                      val week = if (isNumerator(day)) "числитель" else "знаменатель"
+                      val n = list.size
+                      val head = if (n == 0) "Пар нет · $week"
+                      else "$label · $n ${plural(n, arrayOf("пара", "пары", "пар"))} · $week"
+                      rv.setTextViewText(R.id.dayLabel, head.uppercase())
+
+                      // ---- список пар ----
+                      for (i in 0 until ROWS) {
+                          if (i >= list.size) {
+                              rv.setViewVisibility(ROW[i], View.GONE)
+                              continue
+                          }
+                          val c = list[i]
+                          val past = isToday && c.endMin <= cm
+                          val cur = isToday && c.startMin <= cm && cm < c.endMin
+
+                          rv.setViewVisibility(ROW[i], View.VISIBLE)
+                          rv.setTextViewText(START[i], c.start)
+                          rv.setTextViewText(END[i], c.end)
+                          rv.setTextViewText(TITLE[i], shortTitle(c.title))
+                          rv.setTextViewText(ROOM[i], c.room)
+                          rv.setTextColor(START[i], if (past) C_DIM else C_MAIN)
+                          rv.setTextColor(END[i], if (past) C_DIM2 else C_SUB)
+                          rv.setTextColor(TITLE[i], if (past) C_DIM else C_MAIN)
+                          rv.setTextColor(ROOM[i], if (past) C_DIM2 else C_SUB)
+                          rv.setInt(ROW[i], "setBackgroundResource", if (cur) R.drawable.row_current else 0)
+                      }
+
+                      rv.setOnClickPendingIntent(R.id.root, refreshIntent(ctx)) // тап = обновить
+                      return rv
+                  }
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/layout/widget.xml')"
+          cat > 'app/src/main/res/layout/widget.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:scaleType="centerCrop"
+                  android:src="@drawable/bg_anime" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical"
+                  android:paddingHorizontal="14dp"
+                  android:paddingVertical="12dp">
+
+                  <!-- Время + погода -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:orientation="vertical">
+
+                          <TextClock
+                              android:id="@+id/clock"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:fontFamily="sans-serif-light"
+                              android:format12Hour="HH:mm"
+                              android:format24Hour="HH:mm"
+                              android:includeFontPadding="false"
+                              android:textColor="#FFFFFF"
+                              android:textSize="40sp" />
+
+                          <TextClock
+                              android:id="@+id/date"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:format12Hour="EEE, d MMMM"
+                              android:format24Hour="EEE, d MMMM"
+                              android:includeFontPadding="false"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="13sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:gravity="center_horizontal"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/wIcon"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:includeFontPadding="false"
+                              android:textSize="28sp" />
+
+                          <TextView
+                              android:id="@+id/wText"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="2dp"
+                              android:includeFontPadding="false"
+                              android:textColor="#D9FFFFFF"
+                              android:textSize="13sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <!-- Заголовок списка -->
+                  <TextView
+                      android:id="@+id/dayLabel"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="14dp"
+                      android:layout_marginBottom="2dp"
+                      android:includeFontPadding="false"
+                      android:letterSpacing="0.08"
+                      android:textColor="#99FFFFFF"
+                      android:textSize="11sp"
+                      android:textStyle="bold" />
+
+                  <LinearLayout
+                      android:id="@+id/row0"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="3dp"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal"
+                      android:paddingHorizontal="8dp"
+                      android:paddingVertical="5dp"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:layout_width="46dp"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/start0"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:includeFontPadding="false"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/end0"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:includeFontPadding="false"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="10sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/title0"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/room0"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="11sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:id="@+id/row1"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="3dp"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal"
+                      android:paddingHorizontal="8dp"
+                      android:paddingVertical="5dp"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:layout_width="46dp"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/start1"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:includeFontPadding="false"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/end1"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:includeFontPadding="false"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="10sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/title1"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/room1"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="11sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:id="@+id/row2"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="3dp"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal"
+                      android:paddingHorizontal="8dp"
+                      android:paddingVertical="5dp"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:layout_width="46dp"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/start2"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:includeFontPadding="false"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/end2"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:includeFontPadding="false"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="10sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/title2"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/room2"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="11sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:id="@+id/row3"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="3dp"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal"
+                      android:paddingHorizontal="8dp"
+                      android:paddingVertical="5dp"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:layout_width="46dp"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/start3"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:includeFontPadding="false"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/end3"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:includeFontPadding="false"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="10sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/title3"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/room3"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="11sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:id="@+id/row4"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="3dp"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal"
+                      android:paddingHorizontal="8dp"
+                      android:paddingVertical="5dp"
+                      android:visibility="gone">
+
+                      <LinearLayout
+                          android:layout_width="46dp"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/start4"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:includeFontPadding="false"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/end4"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:includeFontPadding="false"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="10sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/title4"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#FFFFFF"
+                              android:textSize="13sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/room4"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="1dp"
+                              android:ellipsize="end"
+                              android:includeFontPadding="false"
+                              android:maxLines="1"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="11sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+              </LinearLayout>
+          </FrameLayout>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/widget_bg.xml')"
+          cat > 'app/src/main/res/drawable/widget_bg.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#FF16171B" />
+              <corners android:radius="24dp" />
+          </shape>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/row_current.xml')"
+          cat > 'app/src/main/res/drawable/row_current.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#26FFFFFF" />
+              <stroke android:width="1dp" android:color="#33FFFFFF" />
+              <corners android:radius="12dp" />
+          </shape>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_anime.xml')"
+          cat > 'app/src/main/res/drawable/bg_anime.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- Фон в аниме-стиле: ночное небо, луна, искры, городской силуэт. Только оттенки серого. -->
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="300dp"
+              android:height="360dp"
+              android:viewportWidth="300"
+              android:viewportHeight="360">
+              <path android:pathData="M0,0h300v360h-300z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient
+                          android:type="linear"
+                          android:startX="0" android:startY="0"
+                          android:endX="0" android:endY="360">
+                          <item android:offset="0" android:color="#FF131418" />
+                          <item android:offset="0.6" android:color="#FF23252B" />
+                          <item android:offset="1" android:color="#FF2F3138" />
+                      </gradient>
+                  </aapt:attr>
+              </path>
+              <path android:pathData="M118,120 a100,100 0 1,0 200,0 a100,100 0 1,0 -200,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.025"/>
+              <path android:pathData="M142,120 a76,76 0 1,0 152,0 a76,76 0 1,0 -152,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.035"/>
+              <path android:pathData="M162,120 a56,56 0 1,0 112,0 a56,56 0 1,0 -112,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.05"/>
+              <path android:pathData="M180,120 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0z" android:fillColor="#E9EAEE" android:fillAlpha="0.3"/>
+              <path android:pathData="M198,110 a8,8 0 1,0 16,0 a8,8 0 1,0 -16,0z" android:fillColor="#000000" android:fillAlpha="0.07"/>
+              <path android:pathData="M224,134 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0z" android:fillColor="#000000" android:fillAlpha="0.07"/>
+              <path android:pathData="M224,104 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0z" android:fillColor="#000000" android:fillAlpha="0.06"/>
+              <path android:pathData="M171,120 a47,47 0 1,0 94,0 a47,47 0 1,0 -94,0z" android:strokeColor="#FFFFFF" android:strokeAlpha="0.14" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M8,196 a62,5 0 1,0 124,0 a62,5 0 1,0 -124,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.05"/>
+              <path android:pathData="M62,205 a48,4 0 1,0 96,0 a48,4 0 1,0 -96,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.04"/>
+              <path android:pathData="M179,178 a56,4 0 1,0 112,0 a56,4 0 1,0 -112,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.05"/>
+              <path android:pathData="M166,188 a34,3 0 1,0 68,0 a34,3 0 1,0 -68,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.04"/>
+              <path android:pathData="M0,232 a40,3 0 1,0 80,0 a40,3 0 1,0 -80,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.035"/>
+              <path android:pathData="M40,33 L41.5,38.5 L47,40 L41.5,41.5 L40,47 L38.5,41.5 L33,40 L38.5,38.5z" android:fillColor="#FFFFFF" android:fillAlpha="0.75"/>
+              <path android:pathData="M110,24 L110.9,27.1 L114,28 L110.9,28.9 L110,32 L109.1,28.9 L106,28 L109.1,27.1z" android:fillColor="#FFFFFF" android:fillAlpha="0.6"/>
+              <path android:pathData="M150,67 L151.1,70.9 L155,72 L151.1,73.1 L150,77 L148.9,73.1 L145,72 L148.9,70.9z" android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M272,30 L273.3,34.7 L278,36 L273.3,37.3 L272,42 L270.7,37.3 L266,36 L270.7,34.7z" android:fillColor="#FFFFFF" android:fillAlpha="0.7"/>
+              <path android:pathData="M260,196 L260.9,199.1 L264,200 L260.9,200.9 L260,204 L259.1,200.9 L256,200 L259.1,199.1z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M18,116 L18.9,119.1 L22,120 L18.9,120.9 L18,124 L17.1,120.9 L14,120 L17.1,119.1z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M88,135 L88.7,137.3 L91,138 L88.7,138.7 L88,141 L87.3,138.7 L85,138 L87.3,137.3z" android:fillColor="#FFFFFF" android:fillAlpha="0.45"/>
+              <path android:pathData="M172,19 L172.7,21.3 L175,22 L172.7,22.7 L172,25 L171.3,22.7 L169,22 L171.3,21.3z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M285,147 L285.7,149.3 L288,150 L285.7,150.7 L285,153 L284.3,150.7 L282,150 L284.3,149.3z" android:fillColor="#FFFFFF" android:fillAlpha="0.45"/>
+              <path android:pathData="M167.6,81 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M27.3,41 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M32.1,263 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M46.6,226 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M125.6,50 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M292.1,67 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M33.6,299 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M116.1,27 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M217.3,77 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M160.1,290 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M294.9,100 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M283.3,36 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M107.6,258 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M240.9,236 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M130.1,96 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M155.6,272 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M232.3,151 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M265.1,218 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M79.6,254 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M41.9,289 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M181.6,258 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M49.6,142 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M35.9,35 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M230.6,149 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M179.6,15 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M88.6,63 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M114.1,151 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M128.6,207 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M43.6,89 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M284.1,146 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M283.6,146 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M197.1,122 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M93.1,81 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M121.6,10 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M0,287 h19 V360 H0z M20,286 h21 V360 H20z M44,287 h26 V360 H44z M70,324 h25 V360 H70z M98,289 h20 V360 H98z M119,294 h19 V360 H119z M141,284 h22 V360 H141z M164,284 h19 V360 H164z M184,291 h29 V360 H184z M216,324 h27 V360 H216z M243,287 h18 V360 H243z M261,323 h20 V360 H261z M283,286 h23 V360 H283z" android:fillColor="#3A3D45" android:fillAlpha="0.55"/>
+              <path android:pathData="M-4,309 h34 V360 H-4z M32,341 h22 V360 H32z M56,315 h20 V360 H56z M77,339 h37 V360 H77z M114,338 h38 V360 H114z M153,319 h32 V360 H153z M186,333 h35 V360 H186z M221,327 h20 V360 H221z M243,338 h38 V360 H243z M281,329 h38 V360 H281z" android:fillColor="#0D0E11" android:fillAlpha="0.92"/>
+              <path android:pathData="M0,351 h3 v4 h-3z M8,342 h3 v4 h-3z M16,315 h3 v4 h-3z M36,347 h3 v4 h-3z M60,339 h3 v4 h-3z M68,330 h3 v4 h-3z M68,339 h3 v4 h-3z M134,353 h3 v4 h-3z M142,344 h3 v4 h-3z M157,343 h3 v4 h-3z M165,343 h3 v4 h-3z M173,334 h3 v4 h-3z M173,352 h3 v4 h-3z M190,348 h3 v4 h-3z M233,342 h3 v4 h-3z M233,351 h3 v4 h-3z M247,344 h3 v4 h-3z M247,353 h3 v4 h-3z M255,353 h3 v4 h-3z M271,353 h3 v4 h-3z M285,335 h3 v4 h-3z M293,335 h3 v4 h-3z M301,335 h3 v4 h-3z" android:fillColor="#FFFFFF" android:fillAlpha="0.3"/>
+              <path android:pathData="M26,216 h3 V360 h-3z M12,226 h31 v3 h-31z M14,238 h27 v2 h-27z" android:fillColor="#0A0B0D" android:fillAlpha="0.95"/>
+              <path android:pathData="M27,227 Q95,258 160,230" android:strokeColor="#0A0B0D" android:strokeAlpha="0.9" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M27,239 Q95,270 160,242" android:strokeColor="#0A0B0D" android:strokeAlpha="0.9" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M160,230 Q230,262 300,232" android:strokeColor="#0A0B0D" android:strokeAlpha="0.9" android:strokeWidth="1" android:fillColor="#00000000"/>
+          </vector>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/xml/widget_info.xml')"
+          cat > 'app/src/main/res/xml/widget_info.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="250dp"
+              android:targetCellWidth="4"
+              android:targetCellHeight="4"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Moi pary v${{ github.run_number }}" --notes "APK"
