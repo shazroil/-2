@@ -1,0 +1,1315 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write project files
+        run: |
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Pary"
+          include(":app")
+          EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.0" apply false
+          }
+          EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.pary"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.pary"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application android:label="Мои пары">
+                  <receiver
+                      android:name=".PairsWidget"
+                      android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+
+          </manifest>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Schedule.kt')"
+          cat > 'app/src/main/java/com/example/pary/Schedule.kt' <<'EOF'
+          package com.example.pary
+
+          import java.time.DayOfWeek
+          import java.time.LocalDate
+          import java.time.LocalDateTime
+          import java.time.temporal.ChronoUnit
+          import java.time.temporal.TemporalAdjusters
+
+          // ===== НАСТРОЙКА ЧЕРЕДОВАНИЯ НЕДЕЛЬ =====
+          // Неделя, в которую попадает эта дата, — числитель (true) или знаменатель (false).
+          // Поправь, если у тебя наоборот. Дальше недели чередуются сами.
+          val ANCHOR_DATE: LocalDate = LocalDate.of(2026, 12, 7)
+          const val ANCHOR_IS_NUMERATOR = true
+
+          // wk: 'n' — числитель, 'd' — знаменатель, 'a' — каждую неделю
+          // day: 1 = Пн ... 6 = Сб, 0 = Вс
+          data class Cls(
+              val day: Int, val start: String, val end: String,
+              val title: String, val room: String, val wk: Char
+          ) {
+              val startMin get() = toMin(start)
+              val endMin get() = toMin(end)
+          }
+
+          fun toMin(s: String): Int {
+              val p = s.split(":")
+              return p[0].toInt() * 60 + p[1].toInt()
+          }
+
+          private val T = mapOf(
+              1 to ("08:30" to "09:50"), 2 to ("10:00" to "11:20"), 3 to ("11:50" to "13:10"),
+              4 to ("13:20" to "14:40"), 5 to ("15:00" to "16:20"), 6 to ("16:30" to "17:50")
+          )
+
+          private val RUD = "МДК.02.02 Программирование микроконтроллеров" to "Рудых А.Н. А308"
+          private val VOR = "МДК.02.03 Разработка прикладных приложений" to "Воробьев К.А. А200"
+          private val ZHA = "Безопасность жизнедеятельности" to "Жаров И.М. А110"
+          private val PHI = "Основы философии" to "Удольская О.В. А207"
+          private val MET = "Метрология и электротехнические измерения" to "Белобородов В.Г. А013"
+          private val MPS = "МДК.02.01 Микропроцессорные системы" to "Замарацких Д.А. А308"
+          private val RUS = "Русский язык и культура речи" to "Бутузова В.И. А201"
+          private val ENG = "Иностранный язык в профессиональной деятельности" to "Сурова Л.А. П-204"
+          private val ENG4 = "Иностранный язык в профессиональной деятельности" to "Сурова Л.А. А410"
+          private val DB = "Базы данных" to "Саженко Т.В. А309"
+          private val PE = "Физическая культура" to "Моисеев В.С. адм"
+          private val CIF = "МДК.01.02 Разработка и прототипирование цифровых систем" to "Замарацких Д.А. А308"
+
+          // c(день, номер пары, неделя, предмет)
+          private fun c(day: Int, slot: Int, wk: Char, s: Pair<String, String>) =
+              Cls(day, T[slot]!!.first, T[slot]!!.second, s.first, s.second, wk)
+
+          val CLASSES = listOf(
+              c(1, 2, 'n', RUD), c(1, 2, 'd', RUD), c(1, 3, 'n', VOR), c(1, 3, 'd', RUD), c(1, 4, 'd', ZHA), c(1, 5, 'n', RUD),
+              c(2, 1, 'n', VOR), c(2, 2, 'n', PHI), c(2, 3, 'n', MET), c(2, 3, 'd', MPS), c(2, 4, 'd', VOR), c(2, 5, 'd', RUS), c(2, 6, 'd', ZHA),
+              c(3, 1, 'd', RUD), c(3, 2, 'n', ENG), c(3, 2, 'd', DB), c(3, 3, 'n', CIF), c(3, 4, 'n', MPS), c(3, 5, 'n', VOR),
+              c(4, 1, 'n', VOR), c(4, 1, 'd', PE), c(4, 2, 'n', DB), c(4, 2, 'd', PHI), c(4, 3, 'n', ENG4), c(4, 4, 'n', VOR),
+              c(5, 1, 'n', PE), c(5, 1, 'd', MPS), c(5, 2, 'n', ZHA), c(5, 2, 'd', MET), c(5, 3, 'n', RUS), c(5, 4, 'n', MPS),
+              c(6, 1, 'n', MPS), c(6, 1, 'd', CIF), c(6, 2, 'n', MPS), c(6, 2, 'd', CIF), c(6, 3, 'n', CIF)
+          )
+
+          fun isNumerator(d: LocalDate): Boolean {
+              val m = d.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+              val a = ANCHOR_DATE.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+              val same = Math.floorMod(ChronoUnit.WEEKS.between(a, m), 2L) == 0L
+              return if (same) ANCHOR_IS_NUMERATOR else !ANCHOR_IS_NUMERATOR
+          }
+
+          fun classesFor(d: LocalDate): List<Cls> {
+              val dow = d.dayOfWeek.value % 7
+              val w = if (isNumerator(d)) 'n' else 'd'
+              return CLASSES.filter { it.day == dow && (it.wk == 'a' || it.wk == w) }.sortedBy { it.start }
+          }
+
+          class DayState(
+              val current: Cls?, val next: Cls?,
+              val later: Cls?, val laterDate: LocalDate?,
+              val today: List<Cls>
+          )
+
+          fun stateAt(now: LocalDateTime): DayState {
+              val today = now.toLocalDate()
+              val list = classesFor(today)
+              val cm = now.hour * 60 + now.minute
+              val cur = list.firstOrNull { it.startMin <= cm && cm < it.endMin }
+              val nx = list.firstOrNull { it.startMin > cm }
+              var later: Cls? = null
+              var ld: LocalDate? = null
+              if (nx == null) {
+                  for (k in 1..7) {
+                      val d = today.plusDays(k.toLong())
+                      val l = classesFor(d)
+                      if (l.isNotEmpty()) { later = l[0]; ld = d; break }
+                  }
+              }
+              return DayState(cur, nx, later, ld, list)
+          }
+
+          // Короткое название для списка (чтобы влезало в одну строку)
+          fun shortTitle(t: String): String {
+              val s = t.replace(Regex("^МДК\\.\\d+\\.\\d+ "), "")
+              return when (s) {
+                  "Иностранный язык в профессиональной деятельности" -> "Иностранный язык (проф.)"
+                  "Метрология и электротехнические измерения" -> "Метрология и эл. измерения"
+                  "Разработка и прототипирование цифровых систем" -> "Прототипирование цифровых систем"
+                  else -> s
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Weather.kt')"
+          cat > 'app/src/main/java/com/example/pary/Weather.kt' <<'EOF'
+          package com.example.pary
+
+          import android.content.Context
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+
+          // ===== НАСТРОЙКА ПОГОДЫ =====
+          // Впиши свой город (как называется на карте). Координаты найдутся сами.
+          const val CITY = "Иркутск"
+
+          object Weather {
+              private const val PREFS = "weather"
+              private const val MAX_AGE = 20 * 60_000L
+
+              class Info(val temp: Int, val code: Int)
+
+              fun cached(ctx: Context): Info? {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  if (!p.contains("code")) return null
+                  return Info(Math.round(p.getFloat("t", 0f)), p.getInt("code", 0))
+              }
+
+              fun isFresh(ctx: Context): Boolean {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return System.currentTimeMillis() - p.getLong("ts", 0L) < MAX_AGE
+              }
+
+              private fun get(url: String): String {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 8000
+                  c.readTimeout = 8000
+                  try {
+                      return c.inputStream.bufferedReader().use { it.readText() }
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+
+              // Вызывать НЕ из главного потока. true — данные обновились.
+              fun refresh(ctx: Context): Boolean {
+                  return try {
+                      val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      if (p.getString("city", "") != CITY || !p.contains("lat")) {
+                          val g = JSONObject(
+                              get(
+                                  "https://geocoding-api.open-meteo.com/v1/search?name=" +
+                                      URLEncoder.encode(CITY, "UTF-8") + "&count=1&language=ru"
+                              )
+                          ).getJSONArray("results").getJSONObject(0)
+                          p.edit()
+                              .putString("city", CITY)
+                              .putFloat("lat", g.getDouble("latitude").toFloat())
+                              .putFloat("lon", g.getDouble("longitude").toFloat())
+                              .apply()
+                      }
+                      val lat = p.getFloat("lat", 0f)
+                      val lon = p.getFloat("lon", 0f)
+                      val cur = JSONObject(
+                          get(
+                              "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+                                  "&current=temperature_2m,weather_code&timezone=auto"
+                          )
+                      ).getJSONObject("current")
+                      p.edit()
+                          .putFloat("t", cur.getDouble("temperature_2m").toFloat())
+                          .putInt("code", cur.getInt("weather_code"))
+                          .putLong("ts", System.currentTimeMillis())
+                          .apply()
+                      true
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+
+              // WMO-код -> (иконка, текст)
+              fun describe(code: Int): Pair<String, String> = when (code) {
+                  0 -> "☀️" to "Ясно"
+                  1 -> "🌤️" to "Малооблачно"
+                  2 -> "⛅" to "Облачно"
+                  3 -> "☁️" to "Пасмурно"
+                  45, 48 -> "🌫️" to "Туман"
+                  51, 53, 55, 56, 57 -> "🌦️" to "Морось"
+                  61, 63, 65, 66, 67 -> "🌧️" to "Дождь"
+                  71, 73, 75, 77 -> "🌨️" to "Снег"
+                  80, 81, 82 -> "🌧️" to "Ливень"
+                  85, 86 -> "❄️" to "Снегопад"
+                  95, 96, 99 -> "⛈️" to "Гроза"
+                  else -> "🌡️" to "—"
+              }
+
+              fun temp(t: Int): String = (if (t < 0) "−${-t}" else "$t") + "°C"
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/PairsWidget.kt')"
+          cat > 'app/src/main/java/com/example/pary/PairsWidget.kt' <<'EOF'
+          package com.example.pary
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+
+          class PairsWidget : AppWidgetProvider() {
+
+              override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+                  for (id in ids) mgr.updateAppWidget(id, build(ctx, mgr, id))
+                  schedule(ctx)
+                  loadWeatherAsync(ctx)
+              }
+
+              // Размер виджета изменили — пересобираем экран 2 под новую высоту
+              override fun onAppWidgetOptionsChanged(ctx: Context, mgr: AppWidgetManager, id: Int, newOptions: android.os.Bundle) {
+                  mgr.updateAppWidget(id, build(ctx, mgr, id))
+              }
+
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  super.onReceive(ctx, intent)
+                  when (intent.action) {
+                      ACTION_REFRESH -> {
+                          refreshData(ctx)
+                          schedule(ctx)
+                          loadWeatherAsync(ctx)
+                      }
+                      ACTION_TOGGLE -> toggle(ctx)
+                  }
+              }
+
+              override fun onDisabled(ctx: Context) {
+                  ctx.getSystemService(AlarmManager::class.java).cancel(refreshIntent(ctx))
+              }
+
+              private fun ids(ctx: Context): IntArray =
+                  AppWidgetManager.getInstance(ctx).getAppWidgetIds(ComponentName(ctx, PairsWidget::class.java))
+
+              // Погода: подгружаем в фоне не чаще раза в ~20 минут
+              private fun loadWeatherAsync(ctx: Context) {
+                  if (Weather.isFresh(ctx)) return
+                  val pr = goAsync()
+                  Thread {
+                      try {
+                          if (Weather.refresh(ctx)) refreshData(ctx)
+                      } finally {
+                          pr?.finish()
+                      }
+                  }.start()
+              }
+
+              private fun refreshData(ctx: Context) {
+                  val m = AppWidgetManager.getInstance(ctx)
+                  for (id in ids(ctx)) m.updateAppWidget(id, build(ctx, m, id))
+              }
+
+              // Тап в любом месте: главный экран <-> список пар
+              private fun toggle(ctx: Context) {
+                  Pages.setPage(ctx, if (Pages.page(ctx) == 0) 1 else 0)
+                  refreshData(ctx)
+              }
+
+              private fun build(ctx: Context, mgr: AppWidgetManager, id: Int): RemoteViews {
+                  val rv = if (Pages.page(ctx) == 0) {
+                      Pages.main(ctx)
+                  } else {
+                      val h = mgr.getAppWidgetOptions(id).getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)
+                      Pages.day(ctx, h)
+                  }
+                  rv.setOnClickPendingIntent(R.id.page, togglePending(ctx))
+                  return rv
+              }
+
+              companion object {
+                  const val ACTION_REFRESH = "com.example.pary.REFRESH"
+                  const val ACTION_TOGGLE = "com.example.pary.TOGGLE"
+
+                  fun refreshIntent(ctx: Context): PendingIntent {
+                      val i = Intent(ctx, PairsWidget::class.java).setAction(ACTION_REFRESH)
+                      return PendingIntent.getBroadcast(
+                          ctx, 0, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                  }
+
+                  private fun togglePending(ctx: Context): PendingIntent {
+                      val i = Intent(ctx, PairsWidget::class.java).setAction(ACTION_TOGGLE)
+                      return PendingIntent.getBroadcast(
+                          ctx, 2, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                  }
+
+                  // Обновление раз в ~10 минут (точные будильники не нужны)
+                  private fun schedule(ctx: Context) {
+                      ctx.getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
+                          AlarmManager.RTC, System.currentTimeMillis() + 10 * 60_000L, refreshIntent(ctx)
+                      )
+                  }
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Pages.kt')"
+          cat > 'app/src/main/java/com/example/pary/Pages.kt' <<'EOF'
+          package com.example.pary
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.util.TypedValue
+          import android.view.View
+          import android.widget.RemoteViews
+          import java.time.LocalDate
+          import java.time.LocalDateTime
+
+          object Pages {
+              private const val PREFS = "ui"
+
+              private val ACC = listOf(
+                  "В воскресенье", "В понедельник", "Во вторник", "В среду",
+                  "В четверг", "В пятницу", "В субботу"
+              )
+
+              private val C_MAIN = Color.WHITE
+              private val C_SUB = 0xB3FFFFFF.toInt()
+              private val C_DIM = 0x66FFFFFF.toInt()
+              private val C_DIM2 = 0x44FFFFFF.toInt()
+
+              // id слотов экрана 2 (по 6 штук): слот, начало, конец, название (1 стр.), название (2 стр.), аудитория
+              private val SLOT = intArrayOf(R.id.s0, R.id.s1, R.id.s2, R.id.s3, R.id.s4, R.id.s5)
+              private val S_A = intArrayOf(R.id.s0_a, R.id.s1_a, R.id.s2_a, R.id.s3_a, R.id.s4_a, R.id.s5_a)
+              private val S_B = intArrayOf(R.id.s0_b, R.id.s1_b, R.id.s2_b, R.id.s3_b, R.id.s4_b, R.id.s5_b)
+              private val S_C = intArrayOf(R.id.s0_c, R.id.s1_c, R.id.s2_c, R.id.s3_c, R.id.s4_c, R.id.s5_c)
+              private val S_D = intArrayOf(R.id.s0_d, R.id.s1_d, R.id.s2_d, R.id.s3_d, R.id.s4_d, R.id.s5_d)
+              private val S_E = intArrayOf(R.id.s0_e, R.id.s1_e, R.id.s2_e, R.id.s3_e, R.id.s4_e, R.id.s5_e)
+
+              // размеры текста по «ярусам»: время, конец, название, аудитория
+              private val SIZES = arrayOf(
+                  floatArrayOf(18f, 12f, 17f, 14f),
+                  floatArrayOf(16f, 11f, 15f, 13f),
+                  floatArrayOf(14f, 10f, 13f, 12f),
+                  floatArrayOf(12f, 9f, 12f, 10f)
+              )
+
+              fun page(ctx: Context): Int =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt("page", 0)
+
+              fun setPage(ctx: Context, p: Int) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt("page", p).apply()
+              }
+
+              private fun plural(n: Int, f: Array<String>): String {
+                  val a = n % 10
+                  val b = n % 100
+                  return if (a == 1 && b != 11) f[0]
+                  else if (a in 2..4 && (b < 10 || b >= 20)) f[1] else f[2]
+              }
+
+              private fun dayName(day: LocalDate, today: LocalDate): String = when {
+                  day == today -> "Сегодня"
+                  day == today.plusDays(1) -> "Завтра"
+                  else -> ACC[day.dayOfWeek.value % 7]
+              }
+
+              private fun weatherInto(ctx: Context, rv: RemoteViews) {
+                  val w = Weather.cached(ctx)
+                  if (w != null) {
+                      val d = Weather.describe(w.code)
+                      rv.setTextViewText(R.id.wIcon, d.first)
+                      rv.setTextViewText(R.id.wText, d.second + "  " + Weather.temp(w.temp))
+                  } else {
+                      rv.setTextViewText(R.id.wIcon, "🌡️")
+                      rv.setTextViewText(R.id.wText, "Загрузка…")
+                  }
+              }
+
+              // ===== Экран 1: время, погода, текущая / ближайшая пара =====
+              fun main(ctx: Context): RemoteViews {
+                  val rv = RemoteViews(ctx.packageName, R.layout.page_main)
+                  rv.setImageViewResource(R.id.bgImage, Backgrounds.pick())
+                  val now = LocalDateTime.now()
+                  val today = now.toLocalDate()
+
+                  weatherInto(ctx, rv)
+
+                  val st = stateAt(now)
+                  var shown: Cls? = null
+                  var label = ""
+                  if (st.current != null) {
+                      shown = st.current
+                      label = "Сейчас идёт"
+                  } else if (st.next != null) {
+                      shown = st.next
+                      label = "Следующая пара"
+                  } else if (st.later != null && st.laterDate != null) {
+                      shown = st.later
+                      label = dayName(st.laterDate, today) + " · первая пара"
+                  }
+
+                  if (shown != null) {
+                      rv.setViewVisibility(R.id.card, View.VISIBLE)
+                      rv.setViewVisibility(R.id.tEmpty, View.GONE)
+                      rv.setTextViewText(R.id.lbl, label.uppercase())
+                      rv.setTextViewText(R.id.tTime, shown.start + " – " + shown.end)
+                      rv.setTextViewText(R.id.tTitle, shown.title)
+                      rv.setTextViewText(R.id.tRoom, shown.room)
+                  } else {
+                      rv.setViewVisibility(R.id.card, View.GONE)
+                      rv.setViewVisibility(R.id.tEmpty, View.VISIBLE)
+                      rv.setTextViewText(R.id.lbl, "ПАР НЕТ")
+                  }
+
+                  // Строка «Далее» — только пока идёт пара
+                  if (st.current != null) {
+                      val nx = st.next
+                      val t = if (nx != null) "Далее: " + nx.start + " · " + shortTitle(nx.title)
+                      else "Больше пар сегодня нет"
+                      rv.setViewVisibility(R.id.tNext, View.VISIBLE)
+                      rv.setTextViewText(R.id.tNext, t)
+                  } else {
+                      rv.setViewVisibility(R.id.tNext, View.GONE)
+                  }
+                  return rv
+              }
+
+              // ===== Данные экрана 2 =====
+              class DayData(val day: LocalDate, val today: LocalDate, val list: List<Cls>, val minutes: Int) {
+                  val isToday get() = day == today
+              }
+
+              // Сегодня, пока не кончились пары; потом — ближайший день с парами
+              fun dayData(now: LocalDateTime): DayData {
+                  val cm = now.hour * 60 + now.minute
+                  val today = now.toLocalDate()
+                  var day = today
+                  var list = classesFor(today)
+                  if (list.isEmpty() || list.all { it.endMin <= cm }) {
+                      for (k in 1..7) {
+                          val d = today.plusDays(k.toLong())
+                          val l = classesFor(d)
+                          if (l.isNotEmpty()) { day = d; list = l; break }
+                      }
+                  }
+                  return DayData(day, today, list, cm)
+              }
+
+              private fun cleanTitle(t: String) = t.replace(Regex("^МДК\\.\\d+\\.\\d+ "), "")
+
+              // ===== Экран 2: все пары дня, растянутые на весь виджет =====
+              // hDp — высота виджета в dp. Карточки делят всю высоту поровну,
+              // а размер текста подбирается под высоту одной карточки.
+              fun day(ctx: Context, hDp: Int): RemoteViews {
+                  val rv = RemoteViews(ctx.packageName, R.layout.page_day)
+                  rv.setImageViewResource(R.id.bgImage, Backgrounds.pick())
+                  val d = dayData(LocalDateTime.now())
+                  val week = if (isNumerator(d.day)) "числитель" else "знаменатель"
+                  val n = d.list.size.coerceAtMost(SLOT.size)
+                  val head = if (n == 0) "Пар нет · $week"
+                  else dayName(d.day, d.today) + " · " + n + " " + plural(n, arrayOf("пара", "пары", "пар")) + " · " + week
+                  rv.setTextViewText(R.id.dayLabel, head.uppercase())
+                  rv.setViewVisibility(R.id.tEmpty2, if (n == 0) View.VISIBLE else View.GONE)
+
+                  val h = if (hDp > 0) hDp else 200
+                  val rowH = (h - 42) / maxOf(n, 1) - 5
+                  val tier = when {
+                      rowH >= 80 -> 0
+                      rowH >= 60 -> 1
+                      rowH >= 46 -> 2
+                      else -> 3
+                  }
+                  val two = tier <= 1
+                  val sz = SIZES[tier]
+
+                  for (i in SLOT.indices) {
+                      if (i >= n) {
+                          rv.setViewVisibility(SLOT[i], View.GONE)
+                          continue
+                      }
+                      val c = d.list[i]
+                      val past = d.isToday && c.endMin <= d.minutes
+                      val cur = d.isToday && c.startMin <= d.minutes && d.minutes < c.endMin
+                      rv.setViewVisibility(SLOT[i], View.VISIBLE)
+                      rv.setInt(SLOT[i], "setBackgroundResource", if (cur) R.drawable.row_current else R.drawable.row_card)
+
+                      rv.setTextViewText(S_A[i], c.start)
+                      rv.setTextViewText(S_B[i], c.end)
+                      rv.setTextViewText(S_E[i], c.room)
+                      val titleId = if (two) S_D[i] else S_C[i]
+                      val otherId = if (two) S_C[i] else S_D[i]
+                      rv.setViewVisibility(titleId, View.VISIBLE)
+                      rv.setViewVisibility(otherId, View.GONE)
+                      rv.setTextViewText(titleId, if (two) cleanTitle(c.title) else shortTitle(c.title))
+
+                      rv.setTextColor(S_A[i], if (past) C_DIM else C_MAIN)
+                      rv.setTextColor(S_B[i], if (past) C_DIM2 else C_SUB)
+                      rv.setTextColor(titleId, if (past) C_DIM else C_MAIN)
+                      rv.setTextColor(S_E[i], if (past) C_DIM2 else C_SUB)
+
+                      rv.setTextViewTextSize(S_A[i], TypedValue.COMPLEX_UNIT_SP, sz[0])
+                      rv.setTextViewTextSize(S_B[i], TypedValue.COMPLEX_UNIT_SP, sz[1])
+                      rv.setTextViewTextSize(titleId, TypedValue.COMPLEX_UNIT_SP, sz[2])
+                      rv.setTextViewTextSize(S_E[i], TypedValue.COMPLEX_UNIT_SP, sz[3])
+                  }
+                  return rv
+              }
+          }
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/layout/page_main.xml')"
+          cat > 'app/src/main/res/layout/page_main.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/page"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:id="@+id/bgImage"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:scaleType="centerCrop"
+                  android:src="@drawable/bg_winter_night" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical"
+                  android:paddingHorizontal="14dp"
+                  android:paddingVertical="12dp">
+
+                  <!-- Время + погода -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:orientation="vertical">
+
+                          <TextClock
+                              android:id="@+id/clock"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:fontFamily="sans-serif-light"
+                              android:format12Hour="HH:mm"
+                              android:format24Hour="HH:mm"
+                              android:includeFontPadding="false"
+                              android:textColor="#FFFFFF"
+                              android:textSize="36sp" />
+
+                          <TextClock
+                              android:id="@+id/date"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:format12Hour="EEE, d MMMM"
+                              android:format24Hour="EEE, d MMMM"
+                              android:includeFontPadding="false"
+                              android:textColor="#B3FFFFFF"
+                              android:textSize="13sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:gravity="center_horizontal"
+                          android:orientation="vertical">
+
+                          <TextView
+                              android:id="@+id/wIcon"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:includeFontPadding="false"
+                              android:textSize="28sp" />
+
+                          <TextView
+                              android:id="@+id/wText"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="2dp"
+                              android:includeFontPadding="false"
+                              android:textColor="#D9FFFFFF"
+                              android:textSize="13sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <!-- Подпись -->
+                  <TextView
+                      android:id="@+id/lbl"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="10dp"
+                      android:layout_marginBottom="6dp"
+                      android:includeFontPadding="false"
+                      android:letterSpacing="0.08"
+                      android:textColor="#99FFFFFF"
+                      android:textSize="11sp"
+                      android:textStyle="bold" />
+
+                  <!-- Текущая / ближайшая пара -->
+                  <LinearLayout
+                      android:id="@+id/card"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/row_current"
+                      android:orientation="vertical"
+                      android:padding="12dp">
+
+                      <TextView
+                          android:id="@+id/tTime"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:includeFontPadding="false"
+                          android:textColor="#FFFFFF"
+                          android:textSize="14sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tTitle"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="4dp"
+                          android:ellipsize="end"
+                          android:includeFontPadding="false"
+                          android:maxLines="2"
+                          android:textColor="#FFFFFF"
+                          android:textSize="17sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tRoom"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="4dp"
+                          android:ellipsize="end"
+                          android:includeFontPadding="false"
+                          android:maxLines="1"
+                          android:textColor="#B3FFFFFF"
+                          android:textSize="12sp" />
+                  </LinearLayout>
+
+                  <TextView
+                      android:id="@+id/tNext"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="10dp"
+                      android:ellipsize="end"
+                      android:includeFontPadding="false"
+                      android:maxLines="2"
+                      android:textColor="#B3FFFFFF"
+                      android:textSize="12sp"
+                      android:visibility="gone" />
+
+                  <TextView
+                      android:id="@+id/tEmpty"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:includeFontPadding="false"
+                      android:text="Ближайших пар нет"
+                      android:textColor="#B3FFFFFF"
+                      android:textSize="14sp"
+                      android:visibility="gone" />
+              </LinearLayout>
+          </FrameLayout>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/layout/page_day.xml')"
+          cat > 'app/src/main/res/layout/page_day.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/page"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:id="@+id/bgImage"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:scaleType="centerCrop"
+                  android:src="@drawable/bg_winter_night" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical"
+                  android:paddingHorizontal="14dp"
+                  android:paddingVertical="12dp">
+
+                  <TextView
+                      android:id="@+id/dayLabel"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginBottom="4dp"
+                      android:includeFontPadding="false"
+                      android:letterSpacing="0.08"
+                      android:textColor="#99FFFFFF"
+                      android:textSize="11sp"
+                      android:textStyle="bold" />
+
+                  <!-- Карточки пар делят всю оставшуюся высоту поровну -->
+                  <FrameLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="1">
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:orientation="vertical">
+          XEOF
+          for i in 0 1 2 3 4 5; do
+          cat >> 'app/src/main/res/layout/page_day.xml' <<XEOF
+                          <LinearLayout
+                              android:id="@+id/s${i}"
+                              android:layout_width="match_parent"
+                              android:layout_height="0dp"
+                              android:layout_marginBottom="5dp"
+                              android:layout_weight="1"
+                              android:gravity="center_vertical"
+                              android:orientation="horizontal"
+                              android:paddingHorizontal="10dp"
+                              android:visibility="gone">
+
+                              <LinearLayout
+                                  android:layout_width="60dp"
+                                  android:layout_height="wrap_content"
+                                  android:orientation="vertical">
+
+                                  <TextView
+                                      android:id="@+id/s${i}_a"
+                                      android:layout_width="wrap_content"
+                                      android:layout_height="wrap_content"
+                                      android:includeFontPadding="false"
+                                      android:textColor="#FFFFFF"
+                                      android:textSize="14sp"
+                                      android:textStyle="bold" />
+
+                                  <TextView
+                                      android:id="@+id/s${i}_b"
+                                      android:layout_width="wrap_content"
+                                      android:layout_height="wrap_content"
+                                      android:layout_marginTop="1dp"
+                                      android:includeFontPadding="false"
+                                      android:textColor="#B3FFFFFF"
+                                      android:textSize="10sp" />
+                              </LinearLayout>
+
+                              <LinearLayout
+                                  android:layout_width="0dp"
+                                  android:layout_height="wrap_content"
+                                  android:layout_weight="1"
+                                  android:orientation="vertical">
+
+                                  <TextView
+                                      android:id="@+id/s${i}_c"
+                                      android:layout_width="match_parent"
+                                      android:layout_height="wrap_content"
+                                      android:ellipsize="end"
+                                      android:includeFontPadding="false"
+                                      android:maxLines="1"
+                                      android:textColor="#FFFFFF"
+                                      android:textSize="13sp"
+                                      android:textStyle="bold" />
+
+                                  <TextView
+                                      android:id="@+id/s${i}_d"
+                                      android:layout_width="match_parent"
+                                      android:layout_height="wrap_content"
+                                      android:ellipsize="end"
+                                      android:includeFontPadding="false"
+                                      android:maxLines="2"
+                                      android:textColor="#FFFFFF"
+                                      android:textSize="15sp"
+                                      android:textStyle="bold"
+                                      android:visibility="gone" />
+
+                                  <TextView
+                                      android:id="@+id/s${i}_e"
+                                      android:layout_width="match_parent"
+                                      android:layout_height="wrap_content"
+                                      android:layout_marginTop="2dp"
+                                      android:ellipsize="end"
+                                      android:includeFontPadding="false"
+                                      android:maxLines="1"
+                                      android:textColor="#B3FFFFFF"
+                                      android:textSize="11sp" />
+                              </LinearLayout>
+                          </LinearLayout>
+          XEOF
+          done
+          cat >> 'app/src/main/res/layout/page_day.xml' <<'XEOF'
+                      </LinearLayout>
+
+                      <TextView
+                          android:id="@+id/tEmpty2"
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:gravity="center"
+                          android:includeFontPadding="false"
+                          android:text="Свободный день"
+                          android:textColor="#B3FFFFFF"
+                          android:textSize="18sp"
+                          android:visibility="gone" />
+                  </FrameLayout>
+              </LinearLayout>
+          </FrameLayout>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/row_card.xml')"
+          cat > 'app/src/main/res/drawable/row_card.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#14FFFFFF" />
+              <corners android:radius="12dp" />
+          </shape>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/widget_bg.xml')"
+          cat > 'app/src/main/res/drawable/widget_bg.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#FF16171B" />
+              <corners android:radius="24dp" />
+          </shape>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/row_current.xml')"
+          cat > 'app/src/main/res/drawable/row_current.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#26FFFFFF" />
+              <stroke android:width="1dp" android:color="#33FFFFFF" />
+              <corners android:radius="12dp" />
+          </shape>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_anime.xml')"
+          cat > 'app/src/main/res/drawable/bg_anime.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- Фон в аниме-стиле: ночное небо, луна, искры, городской силуэт. Только оттенки серого. -->
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="300dp"
+              android:height="360dp"
+              android:viewportWidth="300"
+              android:viewportHeight="360">
+              <path android:pathData="M0,0h300v360h-300z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient
+                          android:type="linear"
+                          android:startX="0" android:startY="0"
+                          android:endX="0" android:endY="360">
+                          <item android:offset="0" android:color="#FF131418" />
+                          <item android:offset="0.6" android:color="#FF23252B" />
+                          <item android:offset="1" android:color="#FF2F3138" />
+                      </gradient>
+                  </aapt:attr>
+              </path>
+              <path android:pathData="M118,120 a100,100 0 1,0 200,0 a100,100 0 1,0 -200,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.025"/>
+              <path android:pathData="M142,120 a76,76 0 1,0 152,0 a76,76 0 1,0 -152,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.035"/>
+              <path android:pathData="M162,120 a56,56 0 1,0 112,0 a56,56 0 1,0 -112,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.05"/>
+              <path android:pathData="M180,120 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0z" android:fillColor="#E9EAEE" android:fillAlpha="0.3"/>
+              <path android:pathData="M198,110 a8,8 0 1,0 16,0 a8,8 0 1,0 -16,0z" android:fillColor="#000000" android:fillAlpha="0.07"/>
+              <path android:pathData="M224,134 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0z" android:fillColor="#000000" android:fillAlpha="0.07"/>
+              <path android:pathData="M224,104 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0z" android:fillColor="#000000" android:fillAlpha="0.06"/>
+              <path android:pathData="M171,120 a47,47 0 1,0 94,0 a47,47 0 1,0 -94,0z" android:strokeColor="#FFFFFF" android:strokeAlpha="0.14" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M8,196 a62,5 0 1,0 124,0 a62,5 0 1,0 -124,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.05"/>
+              <path android:pathData="M62,205 a48,4 0 1,0 96,0 a48,4 0 1,0 -96,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.04"/>
+              <path android:pathData="M179,178 a56,4 0 1,0 112,0 a56,4 0 1,0 -112,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.05"/>
+              <path android:pathData="M166,188 a34,3 0 1,0 68,0 a34,3 0 1,0 -68,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.04"/>
+              <path android:pathData="M0,232 a40,3 0 1,0 80,0 a40,3 0 1,0 -80,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.035"/>
+              <path android:pathData="M40,33 L41.5,38.5 L47,40 L41.5,41.5 L40,47 L38.5,41.5 L33,40 L38.5,38.5z" android:fillColor="#FFFFFF" android:fillAlpha="0.75"/>
+              <path android:pathData="M110,24 L110.9,27.1 L114,28 L110.9,28.9 L110,32 L109.1,28.9 L106,28 L109.1,27.1z" android:fillColor="#FFFFFF" android:fillAlpha="0.6"/>
+              <path android:pathData="M150,67 L151.1,70.9 L155,72 L151.1,73.1 L150,77 L148.9,73.1 L145,72 L148.9,70.9z" android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M272,30 L273.3,34.7 L278,36 L273.3,37.3 L272,42 L270.7,37.3 L266,36 L270.7,34.7z" android:fillColor="#FFFFFF" android:fillAlpha="0.7"/>
+              <path android:pathData="M260,196 L260.9,199.1 L264,200 L260.9,200.9 L260,204 L259.1,200.9 L256,200 L259.1,199.1z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M18,116 L18.9,119.1 L22,120 L18.9,120.9 L18,124 L17.1,120.9 L14,120 L17.1,119.1z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M88,135 L88.7,137.3 L91,138 L88.7,138.7 L88,141 L87.3,138.7 L85,138 L87.3,137.3z" android:fillColor="#FFFFFF" android:fillAlpha="0.45"/>
+              <path android:pathData="M172,19 L172.7,21.3 L175,22 L172.7,22.7 L172,25 L171.3,22.7 L169,22 L171.3,21.3z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M285,147 L285.7,149.3 L288,150 L285.7,150.7 L285,153 L284.3,150.7 L282,150 L284.3,149.3z" android:fillColor="#FFFFFF" android:fillAlpha="0.45"/>
+              <path android:pathData="M167.6,81 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M27.3,41 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M32.1,263 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M46.6,226 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M125.6,50 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M292.1,67 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M33.6,299 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M116.1,27 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M217.3,77 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M160.1,290 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M294.9,100 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M283.3,36 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M107.6,258 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M240.9,236 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M130.1,96 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M155.6,272 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M232.3,151 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M265.1,218 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M79.6,254 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M41.9,289 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M181.6,258 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M49.6,142 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M35.9,35 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M230.6,149 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M179.6,15 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M88.6,63 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M114.1,151 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M128.6,207 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M43.6,89 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M284.1,146 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M283.6,146 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.35"/>
+              <path android:pathData="M197.1,122 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.25"/>
+              <path android:pathData="M93.1,81 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M121.6,10 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M0,287 h19 V360 H0z M20,286 h21 V360 H20z M44,287 h26 V360 H44z M70,324 h25 V360 H70z M98,289 h20 V360 H98z M119,294 h19 V360 H119z M141,284 h22 V360 H141z M164,284 h19 V360 H164z M184,291 h29 V360 H184z M216,324 h27 V360 H216z M243,287 h18 V360 H243z M261,323 h20 V360 H261z M283,286 h23 V360 H283z" android:fillColor="#3A3D45" android:fillAlpha="0.55"/>
+              <path android:pathData="M-4,309 h34 V360 H-4z M32,341 h22 V360 H32z M56,315 h20 V360 H56z M77,339 h37 V360 H77z M114,338 h38 V360 H114z M153,319 h32 V360 H153z M186,333 h35 V360 H186z M221,327 h20 V360 H221z M243,338 h38 V360 H243z M281,329 h38 V360 H281z" android:fillColor="#0D0E11" android:fillAlpha="0.92"/>
+              <path android:pathData="M0,351 h3 v4 h-3z M8,342 h3 v4 h-3z M16,315 h3 v4 h-3z M36,347 h3 v4 h-3z M60,339 h3 v4 h-3z M68,330 h3 v4 h-3z M68,339 h3 v4 h-3z M134,353 h3 v4 h-3z M142,344 h3 v4 h-3z M157,343 h3 v4 h-3z M165,343 h3 v4 h-3z M173,334 h3 v4 h-3z M173,352 h3 v4 h-3z M190,348 h3 v4 h-3z M233,342 h3 v4 h-3z M233,351 h3 v4 h-3z M247,344 h3 v4 h-3z M247,353 h3 v4 h-3z M255,353 h3 v4 h-3z M271,353 h3 v4 h-3z M285,335 h3 v4 h-3z M293,335 h3 v4 h-3z M301,335 h3 v4 h-3z" android:fillColor="#FFFFFF" android:fillAlpha="0.3"/>
+              <path android:pathData="M26,216 h3 V360 h-3z M12,226 h31 v3 h-31z M14,238 h27 v2 h-27z" android:fillColor="#0A0B0D" android:fillAlpha="0.95"/>
+              <path android:pathData="M27,227 Q95,258 160,230" android:strokeColor="#0A0B0D" android:strokeAlpha="0.9" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M27,239 Q95,270 160,242" android:strokeColor="#0A0B0D" android:strokeAlpha="0.9" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M160,230 Q230,262 300,232" android:strokeColor="#0A0B0D" android:strokeAlpha="0.9" android:strokeWidth="1" android:fillColor="#00000000"/>
+          </vector>
+          EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Backgrounds.kt')"
+          cat > 'app/src/main/java/com/example/pary/Backgrounds.kt' <<'XEOF'
+          package com.example.pary
+
+          import java.time.LocalDateTime
+
+          // Фон виджета по сезону и времени суток.
+          // Сейчас есть только зима. Появятся другие сезоны — добавь массивы drawable и ветку в season().
+          object Backgrounds {
+              private val WINTER = intArrayOf(
+                  R.drawable.bg_winter_morning, // 06–11
+                  R.drawable.bg_winter_day,     // 11–16
+                  R.drawable.bg_winter_evening, // 16–21
+                  R.drawable.bg_winter_night    // 21–06
+              )
+
+              private fun season(month: Int): IntArray = WINTER // пока всегда зима
+
+              fun pick(now: LocalDateTime = LocalDateTime.now()): Int {
+                  val part = when (now.hour) {
+                      in 6..10 -> 0
+                      in 11..15 -> 1
+                      in 16..20 -> 2
+                      else -> 3
+                  }
+                  return season(now.monthValue)[part]
+              }
+          }
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_winter_morning.xml')"
+          cat > 'app/src/main/res/drawable/bg_winter_morning.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="300dp" android:height="360dp"
+              android:viewportWidth="300" android:viewportHeight="360">
+              <path android:pathData="M0,0h300v360h-300z"><aapt:attr name="android:fillColor"><gradient android:type="linear" android:startX="0" android:startY="0" android:endX="0" android:endY="360"><item android:offset="0" android:color="#FF2B2D34"/><item android:offset="0.55" android:color="#FF4F525B"/><item android:offset="0.8" android:color="#FF7B7E87"/><item android:offset="1" android:color="#FF4A4D56"/></gradient></aapt:attr></path>
+              <path android:pathData="M-24,240 a120,120 0 1,0 240,0 a120,120 0 1,0 -240,0z "><aapt:attr name="android:fillColor"><gradient android:type="radial" android:centerX="96" android:centerY="240" android:gradientRadius="120"><item android:offset="0" android:color="#59FFFFFF"/><item android:offset="0.5" android:color="#1FFFFFFF"/><item android:offset="1" android:color="#00FFFFFF"/></gradient></aapt:attr></path>
+              <path android:pathData="M72,240 a24,24 0 1,0 48,0 a24,24 0 1,0 -48,0z " android:fillColor="#F4F5F7" android:fillAlpha="0.6"/>
+              <path android:pathData="M64,240 a32,32 0 1,0 64,0 a32,32 0 1,0 -64,0z " android:strokeColor="#FFFFFF" android:strokeAlpha="0.18" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M10,170 a60,3 0 1,0 120,0 a60,3 0 1,0 -120,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.07"/>
+              <path android:pathData="M140,150 a70,3 0 1,0 140,0 a70,3 0 1,0 -140,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.06"/>
+              <path android:pathData="M90,196 a50,2.5 0 1,0 100,0 a50,2.5 0 1,0 -100,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.07"/>
+              <path android:pathData="M210,210 a40,2 0 1,0 80,0 a40,2 0 1,0 -80,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.06"/>
+              <path android:pathData="M0,262 L40,236 L68,252 L112,216 L150,250 L186,228 L228,256 L268,226 L300,246 V360 H0Z" android:fillColor="#6C6F79"/>
+              <path android:pathData="M0,288 L50,262 L96,284 L150,258 L210,286 L262,264 L300,282 V360 H0Z" android:fillColor="#54575F"/>
+              <path android:pathData="M112,216 L103,228 L110,226 L114,231 L119,225 L123,228Z M268,226 L260,236 L266,234 L270,238 L275,233Z M50,262 L43,271 L49,269 L53,273 L58,268Z" android:fillColor="#FFFFFF" android:fillAlpha="0.22"/>
+              <path android:pathData="M0,318 C60,308 120,326 180,316 C230,308 270,322 300,314 V360 H0Z" android:fillColor="#7F828C"/>
+              <path android:pathData="M16,242 L2.3,273.2 L29.7,273.2z M16,263.1 L-4,294.3 L36,294.3z M16,284.1 L-10.2,315.3 L42.2,315.3z M14.5,310.6 h3 V320 h-3z M42,262 L31.4,286 L52.6,286z M42,278.2 L26.6,302.2 L57.4,302.2z M42,294.4 L21.8,318.4 L62.2,318.4z M40.5,314.8 h3 V322 h-3z M68,274 L59.9,292.4 L76.1,292.4z M68,286.4 L56.2,304.8 L79.8,304.8z M68,298.8 L52.5,317.2 L83.5,317.2z M66.5,314.5 h3 V320 h-3z M288,266 L278.8,286.8 L297.2,286.8z M288,280 L274.7,300.8 L301.3,300.8z M288,294.1 L270.5,314.9 L305.5,314.9z M286.5,311.8 h3 V318 h-3z M266,282 L259.3,297.2 L272.7,297.2z M266,292.3 L256.3,307.5 L275.7,307.5z M266,302.5 L253.2,317.7 L278.8,317.7z M264.5,315.4 h3 V320 h-3z " android:fillColor="#2D2F35"/>
+              <path android:pathData="M133.5,197.7 a2.6,2.6 0 1,0 5.1,0 a2.6,2.6 0 1,0 -5.1,0z M137.8,179.7 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0z M55.7,181.1 a2.2,2.2 0 1,0 4.5,0 a2.2,2.2 0 1,0 -4.5,0z M233.6,36.6 a1.9,1.9 0 1,0 3.7,0 a1.9,1.9 0 1,0 -3.7,0z M28.2,284.1 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0z M13.6,343.8 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0z M193.2,217 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0z M6.8,186.8 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M58.5,87.7 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M137.9,156.4 a1.6,1.6 0 1,0 3.1,0 a1.6,1.6 0 1,0 -3.1,0z M154.3,225.5 a1.3,1.3 0 1,0 2.7,0 a1.3,1.3 0 1,0 -2.7,0z M196.2,162.2 a1.2,1.2 0 1,0 2.3,0 a1.2,1.2 0 1,0 -2.3,0z M293.7,348.5 a1.6,1.6 0 1,0 3.1,0 a1.6,1.6 0 1,0 -3.1,0z M209.6,113.1 a1.1,1.1 0 1,0 2.3,0 a1.1,1.1 0 1,0 -2.3,0z M86.9,28.3 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0z M119.6,296.9 a1.3,1.3 0 1,0 2.5,0 a1.3,1.3 0 1,0 -2.5,0z M282.7,297.2 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M63.9,319 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0z M289.3,141.5 a1,1 0 1,0 2.1,0 a1,1 0 1,0 -2.1,0z M186.6,273.4 a1.2,1.2 0 1,0 2.3,0 a1.2,1.2 0 1,0 -2.3,0z M27.7,119.1 a1.7,1.7 0 1,0 3.3,0 a1.7,1.7 0 1,0 -3.3,0z M224.1,44.8 a1.2,1.2 0 1,0 2.3,0 a1.2,1.2 0 1,0 -2.3,0z M32,24.7 a1.5,1.5 0 1,0 3.1,0 a1.5,1.5 0 1,0 -3.1,0z M54.6,197.5 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.3"/>
+              <path android:pathData="M59,257.2 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z M191.2,44.3 a0.8,0.8 0 1,0 1.6,0 a0.8,0.8 0 1,0 -1.6,0z M65.1,97.3 a1.1,1.1 0 1,0 2.1,0 a1.1,1.1 0 1,0 -2.1,0z M237.6,109.2 a1,1 0 1,0 2.1,0 a1,1 0 1,0 -2.1,0z M64.5,140.4 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M190.3,38.7 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z M65.3,93.4 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M99.4,106.5 a0.7,0.7 0 1,0 1.3,0 a0.7,0.7 0 1,0 -1.3,0z M29.6,205.6 a0.7,0.7 0 1,0 1.5,0 a0.7,0.7 0 1,0 -1.5,0z M178.8,132.6 a0.8,0.8 0 1,0 1.7,0 a0.8,0.8 0 1,0 -1.7,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.18"/>
+              <group android:translateX="176" android:translateY="326" android:scaleX="-0.8" android:scaleY="0.8">
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L18,-92 C8,-86 -8,-86 -18,-92Z" android:fillColor="#34363D" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#24262B" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#17181C" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#3A3D45" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#4B4E57" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#CFD1D7" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#CFD1D7" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#34363D" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#C2C5CB" android:fillAlpha="0.95"/>
+              </group>
+              <group android:translateX="228" android:translateY="322" android:scaleX="1.0" android:scaleY="1.0">
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L20,-70 C10,-63 -10,-63 -20,-70Z" android:fillColor="#1D1F24" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#24262B" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#17181C" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#4B4E57" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#3A3D45" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#CFD1D7" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#CFD1D7" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#1D1F24" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#D8DADE" android:fillAlpha="0.95"/>
+              </group>
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_winter_day.xml')"
+          cat > 'app/src/main/res/drawable/bg_winter_day.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="300dp" android:height="360dp"
+              android:viewportWidth="300" android:viewportHeight="360">
+              <path android:pathData="M0,0h300v360h-300z"><aapt:attr name="android:fillColor"><gradient android:type="linear" android:startX="0" android:startY="0" android:endX="0" android:endY="360"><item android:offset="0" android:color="#FF3A3D45"/><item android:offset="0.5" android:color="#FF5C5F69"/><item android:offset="0.78" android:color="#FF777A83"/><item android:offset="1" android:color="#FF555862"/></gradient></aapt:attr></path>
+              <path android:pathData="M112,92 a110,110 0 1,0 220,0 a110,110 0 1,0 -220,0z "><aapt:attr name="android:fillColor"><gradient android:type="radial" android:centerX="222" android:centerY="92" android:gradientRadius="110"><item android:offset="0" android:color="#59FFFFFF"/><item android:offset="0.5" android:color="#1FFFFFFF"/><item android:offset="1" android:color="#00FFFFFF"/></gradient></aapt:attr></path>
+              <path android:pathData="M200,92 a22,22 0 1,0 44,0 a22,22 0 1,0 -44,0z " android:fillColor="#F4F5F7" android:fillAlpha="0.6"/>
+              <path android:pathData="M192,92 a30,30 0 1,0 60,0 a30,30 0 1,0 -60,0z " android:strokeColor="#FFFFFF" android:strokeAlpha="0.18" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M24,120 a56,3 0 1,0 112,0 a56,3 0 1,0 -112,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.08"/>
+              <path android:pathData="M166,170 a64,3 0 1,0 128,0 a64,3 0 1,0 -128,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.07"/>
+              <path android:pathData="M110,92 a40,2.5 0 1,0 80,0 a40,2.5 0 1,0 -80,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.07"/>
+              <path android:pathData="M0,262 L40,236 L68,252 L112,216 L150,250 L186,228 L228,256 L268,226 L300,246 V360 H0Z" android:fillColor="#82858F"/>
+              <path android:pathData="M0,288 L50,262 L96,284 L150,258 L210,286 L262,264 L300,282 V360 H0Z" android:fillColor="#656872"/>
+              <path android:pathData="M112,216 L103,228 L110,226 L114,231 L119,225 L123,228Z M268,226 L260,236 L266,234 L270,238 L275,233Z M50,262 L43,271 L49,269 L53,273 L58,268Z" android:fillColor="#FFFFFF" android:fillAlpha="0.22"/>
+              <path android:pathData="M0,318 C60,308 120,326 180,316 C230,308 270,322 300,314 V360 H0Z" android:fillColor="#8D9099"/>
+              <path android:pathData="M16,242 L2.3,273.2 L29.7,273.2z M16,263.1 L-4,294.3 L36,294.3z M16,284.1 L-10.2,315.3 L42.2,315.3z M14.5,310.6 h3 V320 h-3z M42,262 L31.4,286 L52.6,286z M42,278.2 L26.6,302.2 L57.4,302.2z M42,294.4 L21.8,318.4 L62.2,318.4z M40.5,314.8 h3 V322 h-3z M68,274 L59.9,292.4 L76.1,292.4z M68,286.4 L56.2,304.8 L79.8,304.8z M68,298.8 L52.5,317.2 L83.5,317.2z M66.5,314.5 h3 V320 h-3z M288,266 L278.8,286.8 L297.2,286.8z M288,280 L274.7,300.8 L301.3,300.8z M288,294.1 L270.5,314.9 L305.5,314.9z M286.5,311.8 h3 V318 h-3z M266,282 L259.3,297.2 L272.7,297.2z M266,292.3 L256.3,307.5 L275.7,307.5z M266,302.5 L253.2,317.7 L278.8,317.7z M264.5,315.4 h3 V320 h-3z " android:fillColor="#35373E"/>
+              <path android:pathData="M282.2,52.6 a1.6,1.6 0 1,0 3.1,0 a1.6,1.6 0 1,0 -3.1,0z M293.9,67.8 a1.7,1.7 0 1,0 3.3,0 a1.7,1.7 0 1,0 -3.3,0z M191.7,123.6 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0z M69.8,336 a1.9,1.9 0 1,0 3.8,0 a1.9,1.9 0 1,0 -3.8,0z M177.2,326.5 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0z M272.2,249 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z M259.5,208 a1.9,1.9 0 1,0 3.8,0 a1.9,1.9 0 1,0 -3.8,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M58.1,298 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z M276.2,271.8 a1.7,1.7 0 1,0 3.3,0 a1.7,1.7 0 1,0 -3.3,0z M168,245.6 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z M78.3,335 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0z M230.7,334.3 a1.4,1.4 0 1,0 2.9,0 a1.4,1.4 0 1,0 -2.9,0z M44.1,289.5 a1.4,1.4 0 1,0 2.9,0 a1.4,1.4 0 1,0 -2.9,0z M56.6,21 a1.4,1.4 0 1,0 2.7,0 a1.4,1.4 0 1,0 -2.7,0z M12.1,324.1 a1.3,1.3 0 1,0 2.7,0 a1.3,1.3 0 1,0 -2.7,0z M153.7,145.7 a1.4,1.4 0 1,0 2.9,0 a1.4,1.4 0 1,0 -2.9,0z M270.4,110.3 a1.2,1.2 0 1,0 2.5,0 a1.2,1.2 0 1,0 -2.5,0z M172.7,106.9 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z M161.1,154 a1.5,1.5 0 1,0 2.9,0 a1.5,1.5 0 1,0 -2.9,0z M156.5,34.5 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0z M106.6,153.4 a1.3,1.3 0 1,0 2.5,0 a1.3,1.3 0 1,0 -2.5,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.3"/>
+              <path android:pathData="M274.5,333.4 a0.9,0.9 0 1,0 1.7,0 a0.9,0.9 0 1,0 -1.7,0z M120,37.4 a1,1 0 1,0 2.1,0 a1,1 0 1,0 -2.1,0z M53.2,193.1 a0.8,0.8 0 1,0 1.6,0 a0.8,0.8 0 1,0 -1.6,0z M99.2,127.6 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z M13.8,189.3 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M192,73.7 a0.9,0.9 0 1,0 1.9,0 a0.9,0.9 0 1,0 -1.9,0z M18.2,146.1 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M271.9,163.4 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.18"/>
+              <group android:translateX="176" android:translateY="326" android:scaleX="-0.8" android:scaleY="0.8">
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L18,-92 C8,-86 -8,-86 -18,-92Z" android:fillColor="#3E4048" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#2B2D33" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#1B1C20" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#4B4E57" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#5A5D66" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#E1E2E6" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#E1E2E6" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#3E4048" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#D8DADE" android:fillAlpha="0.95"/>
+              </group>
+              <group android:translateX="228" android:translateY="322" android:scaleX="1.0" android:scaleY="1.0">
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L20,-70 C10,-63 -10,-63 -20,-70Z" android:fillColor="#2A2C32" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#2B2D33" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#1B1C20" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#5A5D66" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#4B4E57" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#E1E2E6" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#E1E2E6" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#2A2C32" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#ECEEF1" android:fillAlpha="0.95"/>
+              <path android:pathData="M-16,-119 C-16,-142 16,-142 16,-119Z M-17,-120 h34 v6 h-34z" android:fillColor="#D4D6DB" android:fillAlpha="0.95"/>
+              <path android:pathData="M-5,-141 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0z " android:fillColor="#D4D6DB" android:fillAlpha="0.95"/>
+              </group>
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_winter_evening.xml')"
+          cat > 'app/src/main/res/drawable/bg_winter_evening.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="300dp" android:height="360dp"
+              android:viewportWidth="300" android:viewportHeight="360">
+              <path android:pathData="M0,0h300v360h-300z"><aapt:attr name="android:fillColor"><gradient android:type="linear" android:startX="0" android:startY="0" android:endX="0" android:endY="360"><item android:offset="0" android:color="#FF1D1E24"/><item android:offset="0.5" android:color="#FF3B3D46"/><item android:offset="0.78" android:color="#FF656872"/><item android:offset="1" android:color="#FF35373F"/></gradient></aapt:attr></path>
+              <path android:pathData="M-62,252 a140,140 0 1,0 280,0 a140,140 0 1,0 -280,0z "><aapt:attr name="android:fillColor"><gradient android:type="radial" android:centerX="78" android:centerY="252" android:gradientRadius="140"><item android:offset="0" android:color="#59FFFFFF"/><item android:offset="0.5" android:color="#1FFFFFFF"/><item android:offset="1" android:color="#00FFFFFF"/></gradient></aapt:attr></path>
+              <path android:pathData="M46,252 a32,32 0 1,0 64,0 a32,32 0 1,0 -64,0z " android:fillColor="#F4F5F7" android:fillAlpha="0.6"/>
+              <path android:pathData="M38,252 a40,40 0 1,0 80,0 a40,40 0 1,0 -80,0z " android:strokeColor="#FFFFFF" android:strokeAlpha="0.18" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M20,176 a70,2.5 0 1,0 140,0 a70,2.5 0 1,0 -140,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.09"/>
+              <path android:pathData="M150,196 a60,2 0 1,0 120,0 a60,2 0 1,0 -120,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.08"/>
+              <path android:pathData="M16,208 a44,2 0 1,0 88,0 a44,2 0 1,0 -88,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.07"/>
+              <path android:pathData="M210,160 a40,2 0 1,0 80,0 a40,2 0 1,0 -80,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.06"/>
+              <path android:pathData="M0,262 L40,236 L68,252 L112,216 L150,250 L186,228 L228,256 L268,226 L300,246 V360 H0Z" android:fillColor="#454851"/>
+              <path android:pathData="M0,288 L50,262 L96,284 L150,258 L210,286 L262,264 L300,282 V360 H0Z" android:fillColor="#30323A"/>
+              <path android:pathData="M112,216 L103,228 L110,226 L114,231 L119,225 L123,228Z M268,226 L260,236 L266,234 L270,238 L275,233Z M50,262 L43,271 L49,269 L53,273 L58,268Z" android:fillColor="#FFFFFF" android:fillAlpha="0.22"/>
+              <path android:pathData="M0,318 C60,308 120,326 180,316 C230,308 270,322 300,314 V360 H0Z" android:fillColor="#4C4F58"/>
+              <path android:pathData="M16,242 L2.3,273.2 L29.7,273.2z M16,263.1 L-4,294.3 L36,294.3z M16,284.1 L-10.2,315.3 L42.2,315.3z M14.5,310.6 h3 V320 h-3z M42,262 L31.4,286 L52.6,286z M42,278.2 L26.6,302.2 L57.4,302.2z M42,294.4 L21.8,318.4 L62.2,318.4z M40.5,314.8 h3 V322 h-3z M68,274 L59.9,292.4 L76.1,292.4z M68,286.4 L56.2,304.8 L79.8,304.8z M68,298.8 L52.5,317.2 L83.5,317.2z M66.5,314.5 h3 V320 h-3z M288,266 L278.8,286.8 L297.2,286.8z M288,280 L274.7,300.8 L301.3,300.8z M288,294.1 L270.5,314.9 L305.5,314.9z M286.5,311.8 h3 V318 h-3z M266,282 L259.3,297.2 L272.7,297.2z M266,292.3 L256.3,307.5 L275.7,307.5z M266,302.5 L253.2,317.7 L278.8,317.7z M264.5,315.4 h3 V320 h-3z " android:fillColor="#1C1D21"/>
+              <path android:pathData="M72,238 a46,46 0 1,0 92,0 a46,46 0 1,0 -92,0z "><aapt:attr name="android:fillColor"><gradient android:type="radial" android:centerX="118" android:centerY="238" android:gradientRadius="46"><item android:offset="0" android:color="#59FFFFFF"/><item android:offset="1" android:color="#00FFFFFF"/></gradient></aapt:attr></path>
+              <path android:pathData="M117,244 h3 V322 h-3z M110,240 h17 v-3 h-17z" android:fillColor="#0C0D0F" android:fillAlpha="0.9"/>
+              <path android:pathData="M114.8,240 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.9"/>
+              <path android:pathData="M168.1,222.8 a2.4,2.4 0 1,0 4.9,0 a2.4,2.4 0 1,0 -4.9,0z M82.5,229.5 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0z M267.1,68.5 a2.3,2.3 0 1,0 4.5,0 a2.3,2.3 0 1,0 -4.5,0z M181.6,178.2 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0z M155.7,158.1 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0z M187.7,108.2 a1.9,1.9 0 1,0 3.8,0 a1.9,1.9 0 1,0 -3.8,0z M146.7,22.2 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0z M216.4,151.4 a2.5,2.5 0 1,0 4.9,0 a2.5,2.5 0 1,0 -4.9,0z M272.7,196.2 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0z M35.6,23.4 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.5"/>
+              <path android:pathData="M85.5,77.8 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z M221.7,46.6 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0z M73.9,98.4 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M155.9,109.3 a1.3,1.3 0 1,0 2.5,0 a1.3,1.3 0 1,0 -2.5,0z M57.1,42.1 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M257.4,262.6 a1.4,1.4 0 1,0 2.7,0 a1.4,1.4 0 1,0 -2.7,0z M39.1,55.5 a1.1,1.1 0 1,0 2.1,0 a1.1,1.1 0 1,0 -2.1,0z M95.2,23.9 a1.2,1.2 0 1,0 2.3,0 a1.2,1.2 0 1,0 -2.3,0z M61.8,70.7 a1.4,1.4 0 1,0 2.9,0 a1.4,1.4 0 1,0 -2.9,0z M136.5,167.8 a1.2,1.2 0 1,0 2.5,0 a1.2,1.2 0 1,0 -2.5,0z M160.2,275.7 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0z M23.3,170.5 a1.2,1.2 0 1,0 2.5,0 a1.2,1.2 0 1,0 -2.5,0z M230.3,42.4 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z M7,191.6 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0z M94.6,311.6 a1.5,1.5 0 1,0 2.9,0 a1.5,1.5 0 1,0 -2.9,0z M50.3,175.2 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z M12.4,34.3 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z M215.7,164.1 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0z M150.4,94.2 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z M283.8,170.7 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.3"/>
+              <path android:pathData="M119.2,281.9 a0.8,0.8 0 1,0 1.6,0 a0.8,0.8 0 1,0 -1.6,0z M33.8,68.1 a1,1 0 1,0 1.9,0 a1,1 0 1,0 -1.9,0z M184.7,103 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z M225.1,338.3 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M129.7,284.1 a1,1 0 1,0 2.1,0 a1,1 0 1,0 -2.1,0z M256.8,263.7 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z M152.4,298.2 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z M213.9,82.9 a0.7,0.7 0 1,0 1.3,0 a0.7,0.7 0 1,0 -1.3,0z M82,205.8 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z M60.9,69.3 a1.1,1.1 0 1,0 2.1,0 a1.1,1.1 0 1,0 -2.1,0z M23.9,324.5 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M170.6,348.5 a0.9,0.9 0 1,0 1.9,0 a0.9,0.9 0 1,0 -1.9,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.18"/>
+              <group android:translateX="176" android:translateY="326" android:scaleX="-0.8" android:scaleY="0.8">
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L18,-92 C8,-86 -8,-86 -18,-92Z" android:fillColor="#202228" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#17181B" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#0E0F11" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#2A2C32" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#34363D" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#B9BBC2" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#B9BBC2" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#202228" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#8C8F97" android:fillAlpha="0.95"/>
+              <path android:pathData="M-16,-119 C-16,-142 16,-142 16,-119Z M-17,-120 h34 v6 h-34z" android:fillColor="#D4D6DB" android:fillAlpha="0.95"/>
+              <path android:pathData="M-5,-141 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0z " android:fillColor="#D4D6DB" android:fillAlpha="0.95"/>
+              </group>
+              <group android:translateX="228" android:translateY="322" android:scaleX="1.0" android:scaleY="1.0">
+              <path android:pathData="M-15,-134 C-11,-166 53,-166 57,-134 C49,-140 41,-140 33,-134 C27,-140 15,-140 9,-134 C1,-140 -7,-140 -15,-134Z" android:fillColor="#565963" android:fillAlpha="0.85"/>
+              <path android:pathData="M21,-44 V-136" android:strokeColor="#565963" android:strokeAlpha="0.9" android:strokeWidth="1.4" android:fillColor="#00000000"/>
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L20,-70 C10,-63 -10,-63 -20,-70Z" android:fillColor="#131417" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#17181B" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#0E0F11" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#34363D" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#2A2C32" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#B9BBC2" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#B9BBC2" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#131417" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#AEB0B8" android:fillAlpha="0.95"/>
+              </group>
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/bg_winter_night.xml')"
+          cat > 'app/src/main/res/drawable/bg_winter_night.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="300dp" android:height="360dp"
+              android:viewportWidth="300" android:viewportHeight="360">
+              <path android:pathData="M0,0h300v360h-300z"><aapt:attr name="android:fillColor"><gradient android:type="linear" android:startX="0" android:startY="0" android:endX="0" android:endY="360"><item android:offset="0" android:color="#FF101114"/><item android:offset="0.6" android:color="#FF1D1E23"/><item android:offset="1" android:color="#FF2D2F36"/></gradient></aapt:attr></path>
+              <path android:pathData="M114,104 a100,100 0 1,0 200,0 a100,100 0 1,0 -200,0z "><aapt:attr name="android:fillColor"><gradient android:type="radial" android:centerX="214" android:centerY="104" android:gradientRadius="100"><item android:offset="0" android:color="#33FFFFFF"/><item android:offset="1" android:color="#00FFFFFF"/></gradient></aapt:attr></path>
+              <path android:pathData="M184,104 a30,30 0 1,0 60,0 a30,30 0 1,0 -60,0z " android:fillColor="#E9EAEE" android:fillAlpha="0.55"/>
+              <path android:pathData="M200,98 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0z M223.5,114 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0z M223,90 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#000000" android:fillAlpha="0.07"/>
+              <path android:pathData="M176,104 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0z " android:strokeColor="#FFFFFF" android:strokeAlpha="0.14" android:strokeWidth="1" android:fillColor="#00000000"/>
+              <path android:pathData="M40,28 L42.2,33.8 L48,36 L42.2,38.2 L40,44 L37.8,38.2 L32,36 L37.8,33.8z " android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M110,19 L111.4,22.6 L115,24 L111.4,25.4 L110,29 L108.6,25.4 L105,24 L108.6,22.6z " android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M150,61 L151.7,65.3 L156,67 L151.7,68.7 L150,73 L148.3,68.7 L144,67 L148.3,65.3z " android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M272,24 L273.7,28.3 L278,30 L273.7,31.7 L272,36 L270.3,31.7 L266,30 L270.3,28.3z " android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M18,112 L19.1,114.9 L22,116 L19.1,117.1 L18,120 L16.9,117.1 L14,116 L16.9,114.9z " android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M260,156 L261.1,158.9 L264,160 L261.1,161.1 L260,164 L258.9,161.1 L256,160 L258.9,158.9z " android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M70,89 L70.8,91.2 L73,92 L70.8,92.8 L70,95 L69.2,92.8 L67,92 L69.2,91.2z " android:fillColor="#FFFFFF" android:fillAlpha="0.65"/>
+              <path android:pathData="M0,262 L40,236 L68,252 L112,216 L150,250 L186,228 L228,256 L268,226 L300,246 V360 H0Z" android:fillColor="#2B2D34"/>
+              <path android:pathData="M0,288 L50,262 L96,284 L150,258 L210,286 L262,264 L300,282 V360 H0Z" android:fillColor="#1C1D21"/>
+              <path android:pathData="M112,216 L103,228 L110,226 L114,231 L119,225 L123,228Z M268,226 L260,236 L266,234 L270,238 L275,233Z M50,262 L43,271 L49,269 L53,273 L58,268Z" android:fillColor="#FFFFFF" android:fillAlpha="0.22"/>
+              <path android:pathData="M0,318 C60,308 120,326 180,316 C230,308 270,322 300,314 V360 H0Z" android:fillColor="#3A3C44"/>
+              <path android:pathData="M16,242 L2.3,273.2 L29.7,273.2z M16,263.1 L-4,294.3 L36,294.3z M16,284.1 L-10.2,315.3 L42.2,315.3z M14.5,310.6 h3 V320 h-3z M42,262 L31.4,286 L52.6,286z M42,278.2 L26.6,302.2 L57.4,302.2z M42,294.4 L21.8,318.4 L62.2,318.4z M40.5,314.8 h3 V322 h-3z M68,274 L59.9,292.4 L76.1,292.4z M68,286.4 L56.2,304.8 L79.8,304.8z M68,298.8 L52.5,317.2 L83.5,317.2z M66.5,314.5 h3 V320 h-3z M288,266 L278.8,286.8 L297.2,286.8z M288,280 L274.7,300.8 L301.3,300.8z M288,294.1 L270.5,314.9 L305.5,314.9z M286.5,311.8 h3 V318 h-3z M266,282 L259.3,297.2 L272.7,297.2z M266,292.3 L256.3,307.5 L275.7,307.5z M266,302.5 L253.2,317.7 L278.8,317.7z M264.5,315.4 h3 V320 h-3z " android:fillColor="#0F1012"/>
+              <path android:pathData="M72,238 a46,46 0 1,0 92,0 a46,46 0 1,0 -92,0z "><aapt:attr name="android:fillColor"><gradient android:type="radial" android:centerX="118" android:centerY="238" android:gradientRadius="46"><item android:offset="0" android:color="#59FFFFFF"/><item android:offset="1" android:color="#00FFFFFF"/></gradient></aapt:attr></path>
+              <path android:pathData="M117,244 h3 V322 h-3z M110,240 h17 v-3 h-17z" android:fillColor="#0C0D0F" android:fillAlpha="0.9"/>
+              <path android:pathData="M114.8,240 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.9"/>
+              <path android:pathData="M120.8,191.5 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0z M54,81.9 a1.6,1.6 0 1,0 3.1,0 a1.6,1.6 0 1,0 -3.1,0z M36.4,7 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0z M151.7,346.4 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0z M112.2,144.1 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0z M96.7,29.4 a2.5,2.5 0 1,0 4.9,0 a2.5,2.5 0 1,0 -4.9,0z M182.6,42.8 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z M29.9,335.8 a1.7,1.7 0 1,0 3.3,0 a1.7,1.7 0 1,0 -3.3,0z M185,339.5 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z M114.2,169.1 a2.5,2.5 0 1,0 5.1,0 a2.5,2.5 0 1,0 -5.1,0z M57.3,93.4 a1.8,1.8 0 1,0 3.6,0 a1.8,1.8 0 1,0 -3.6,0z M16,237.1 a2.4,2.4 0 1,0 4.9,0 a2.4,2.4 0 1,0 -4.9,0z M129.1,17.1 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0z M217.3,230.1 a1.9,1.9 0 1,0 3.8,0 a1.9,1.9 0 1,0 -3.8,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.55"/>
+              <path android:pathData="M245.1,222.2 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z M160.5,84.7 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0z M234.7,240.6 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0z M242.3,294.4 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M48.9,81.2 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M222.6,227.8 a1.4,1.4 0 1,0 2.7,0 a1.4,1.4 0 1,0 -2.7,0z M293.3,127.4 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z M35,121.7 a1.6,1.6 0 1,0 3.1,0 a1.6,1.6 0 1,0 -3.1,0z M179.9,24.5 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0z M16.9,219.6 a1.1,1.1 0 1,0 2.1,0 a1.1,1.1 0 1,0 -2.1,0z M54.8,226.3 a1.6,1.6 0 1,0 3.1,0 a1.6,1.6 0 1,0 -3.1,0z M183.5,105.6 a1.4,1.4 0 1,0 2.9,0 a1.4,1.4 0 1,0 -2.9,0z M82.2,6.3 a1.2,1.2 0 1,0 2.3,0 a1.2,1.2 0 1,0 -2.3,0z M203.9,220.8 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0z M248.3,291.4 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0z M283.6,94.8 a1,1 0 1,0 2.1,0 a1,1 0 1,0 -2.1,0z M152.2,303.3 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0z M162.3,172.7 a1.2,1.2 0 1,0 2.4,0 a1.2,1.2 0 1,0 -2.4,0z M90.2,143.5 a1.4,1.4 0 1,0 2.7,0 a1.4,1.4 0 1,0 -2.7,0z M278.1,29.2 a1.2,1.2 0 1,0 2.3,0 a1.2,1.2 0 1,0 -2.3,0z M278.5,231.4 a1,1 0 1,0 2.1,0 a1,1 0 1,0 -2.1,0z M131.4,229.2 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0z M27.1,316.2 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0z M83.7,188.6 a1.6,1.6 0 1,0 3.1,0 a1.6,1.6 0 1,0 -3.1,0z M73.6,246.7 a1.4,1.4 0 1,0 2.7,0 a1.4,1.4 0 1,0 -2.7,0z M24,98 a1.3,1.3 0 1,0 2.5,0 a1.3,1.3 0 1,0 -2.5,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.32"/>
+              <path android:pathData="M44.1,330.6 a0.7,0.7 0 1,0 1.5,0 a0.7,0.7 0 1,0 -1.5,0z M70.8,210.6 a0.9,0.9 0 1,0 1.7,0 a0.9,0.9 0 1,0 -1.7,0z M96.3,116.6 a0.9,0.9 0 1,0 1.7,0 a0.9,0.9 0 1,0 -1.7,0z M268.5,31.3 a1,1 0 1,0 2.1,0 a1,1 0 1,0 -2.1,0z M276.9,240.4 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M114.6,337.1 a1,1 0 1,0 1.9,0 a1,1 0 1,0 -1.9,0z M203.8,159.3 a0.7,0.7 0 1,0 1.5,0 a0.7,0.7 0 1,0 -1.5,0z M205.3,258.6 a0.6,0.6 0 1,0 1.3,0 a0.6,0.6 0 1,0 -1.3,0z M94.2,189.3 a0.7,0.7 0 1,0 1.5,0 a0.7,0.7 0 1,0 -1.5,0z M41.2,69 a0.6,0.6 0 1,0 1.3,0 a0.6,0.6 0 1,0 -1.3,0z M38.3,139.4 a0.9,0.9 0 1,0 1.7,0 a0.9,0.9 0 1,0 -1.7,0z M189.7,110.6 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z M271.8,222.6 a0.9,0.9 0 1,0 1.9,0 a0.9,0.9 0 1,0 -1.9,0z M204.3,115.4 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z M96.1,229.9 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M8.1,279.3 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z M7.8,30 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0z M253.8,324.2 a0.7,0.7 0 1,0 1.4,0 a0.7,0.7 0 1,0 -1.4,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.2"/>
+              <group android:translateX="176" android:translateY="326" android:scaleX="-0.8" android:scaleY="0.8">
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L18,-92 C8,-86 -8,-86 -18,-92Z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#101114" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#08090A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#1C1D21" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#24262B" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#9A9CA4" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#9A9CA4" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#6E7078" android:fillAlpha="0.95"/>
+              <path android:pathData="M-16,-119 C-16,-142 16,-142 16,-119Z M-17,-120 h34 v6 h-34z" android:fillColor="#D4D6DB" android:fillAlpha="0.95"/>
+              <path android:pathData="M-5,-141 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0z " android:fillColor="#D4D6DB" android:fillAlpha="0.95"/>
+              </group>
+              <group android:translateX="228" android:translateY="322" android:scaleX="1.0" android:scaleY="1.0">
+              <path android:pathData="M-17,-112 C-19,-142 19,-142 17,-112 L20,-70 C10,-63 -10,-63 -20,-70Z" android:fillColor="#0B0C0E" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-38 h7 V-6 h-7z M2,-38 h7 V-6 h-7z" android:fillColor="#101114" android:fillAlpha="0.95"/>
+              <path android:pathData="M-11,-7 h10 v7 h-10z M1,-7 h10 v7 h-10z" android:fillColor="#08090A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-88 C-19,-80 -21,-58 -25,-36 L25,-36 C21,-58 19,-80 14,-88Z" android:fillColor="#24262B" android:fillAlpha="0.95"/>
+              <path android:pathData="M-14,-87 C-23,-78 -26,-62 -24,-46 L-18,-46 C-18,-60 -15,-72 -10,-80Z M14,-87 C23,-78 26,-62 24,-46 L18,-46 C18,-60 15,-72 10,-80Z" android:fillColor="#1C1D21" android:fillAlpha="0.95"/>
+              <path android:pathData="M-24,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z M18,-44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0z " android:fillColor="#9A9CA4" android:fillAlpha="0.95"/>
+              <path android:pathData="M-13.5,-110 a13.5,15 0 1,0 27,0 a13.5,15 0 1,0 -27,0z" android:fillColor="#9A9CA4" android:fillAlpha="0.95"/>
+              <path android:pathData="M-15.5,-112 C-16,-138 16,-138 15.5,-112 C13,-120 9,-124 4,-117 C2,-123 -3,-123 -6,-116 C-8,-121 -13,-120 -15.5,-112Z M-15.5,-112 L-18,-88 L-12,-98 L-12.5,-108Z M15.5,-112 L18,-88 L12,-98 L12.5,-108Z" android:fillColor="#0B0C0E" android:fillAlpha="0.95"/>
+              <path android:pathData="M-9,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z M3,-107 a3,3.8 0 1,0 6,0 a3,3.8 0 1,0 -6,0z" android:fillColor="#14151A" android:fillAlpha="0.95"/>
+              <path android:pathData="M-7.6,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z M4.4,-108.6 a1,1 0 1,0 2,0 a1,1 0 1,0 -2,0z " android:fillColor="#FFFFFF" android:fillAlpha="0.85"/>
+              <path android:pathData="M-2,-99 q2,2 4,0" android:strokeColor="#14151A" android:strokeAlpha="0.7" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              <path android:pathData="M-14,-99 C-6,-93 6,-93 14,-99 L15,-90 C6,-84 -6,-84 -15,-90Z M8,-90 C20,-85 27,-72 24,-58 L18,-60 C20,-72 14,-80 6,-86Z" android:fillColor="#8C8E96" android:fillAlpha="0.95"/>
+              <path android:pathData="M-5,-40 a26,26 0 1,0 52,0 a26,26 0 1,0 -52,0z "><aapt:attr name="android:fillColor"><gradient android:type="radial" android:centerX="21" android:centerY="-40" android:gradientRadius="26"><item android:offset="0" android:color="#66FFFFFF"/><item android:offset="1" android:color="#00FFFFFF"/></gradient></aapt:attr></path>
+              <path android:pathData="M18,-47 h6 v8 h-6z" android:fillColor="#E9EAEE" android:fillAlpha="0.9"/>
+              <path android:pathData="M21,-47 V-52" android:strokeColor="#E9EAEE" android:strokeAlpha="0.8" android:strokeWidth="0.8" android:fillColor="#00000000"/>
+              </group>
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/xml/widget_info.xml')"
+          cat > 'app/src/main/res/xml/widget_info.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="110dp"
+              android:minHeight="110dp"
+              android:minResizeWidth="110dp"
+              android:minResizeHeight="110dp"
+              android:maxResizeWidth="400dp"
+              android:maxResizeHeight="290dp"
+              android:targetCellWidth="4"
+              android:targetCellHeight="3"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/page_main"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Moi pary v${{ github.run_number }}" --notes "APK"
