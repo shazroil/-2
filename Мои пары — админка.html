@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мои пары — админка</title>
+<meta name="claude:search" content="Admin panel for a schedule app. Shows a list of installed devices with model, version, install date and last seen time, and lets the admin block a device or send it a dismissible notification. Simple card layout with light and dark themes. Similar to a device management console.">
+<style>
+  :root{--bg:#f4f5f7;--card:#fff;--tx:#1c1e21;--mu:#6b7280;--br:#e3e5e8;--ac:#2563eb;--rd:#dc2626;--gn:#16a34a}
+  @media (prefers-color-scheme:dark){:root{--bg:#111214;--card:#1c1d20;--tx:#eceef1;--mu:#9aa0a8;--br:#2c2e33;--ac:#5b8cff;--rd:#ef5350;--gn:#4caf50}}
+  *{box-sizing:border-box}
+  body{margin:0;font:15px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--tx)}
+  header{display:flex;justify-content:space-between;align-items:center;padding:14px 16px;background:var(--card);border-bottom:1px solid var(--br);position:sticky;top:0;z-index:5}
+  h1{font-size:18px;margin:0}
+  main{max-width:760px;margin:0 auto;padding:16px}
+  .card{background:var(--card);border:1px solid var(--br);border-radius:14px;padding:14px;margin-bottom:12px}
+  input,textarea{width:100%;padding:10px 12px;border:1px solid var(--br);border-radius:10px;background:var(--bg);color:var(--tx);font:inherit;margin-top:8px}
+  button{font:inherit;border:0;border-radius:10px;padding:9px 14px;cursor:pointer;background:var(--ac);color:#fff}
+  button.sec{background:transparent;color:var(--tx);border:1px solid var(--br)}
+  button.red{background:var(--rd)}button.grn{background:var(--gn)}
+  button:disabled{opacity:.5}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+  .name{font-weight:600}
+  .mu{color:var(--mu);font-size:13px}
+  .badge{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--br);white-space:nowrap}
+  .on{color:var(--gn);border-color:var(--gn)}.blk{color:var(--rd);border-color:var(--rd)}
+  .stats{display:flex;gap:12px;margin-bottom:12px}
+  .stats .card{flex:1;margin:0;text-align:center}
+  .stats b{font-size:22px;display:block}
+  #err{color:var(--rd);margin-top:8px;min-height:1em;font-size:13px}
+  .hide{display:none}
+</style>
+</head>
+<body>
+
+<div id="login" style="max-width:360px;margin:12vh auto;padding:16px">
+  <div class="card">
+    <h1>Вход в админку</h1>
+    <input id="em" type="email" placeholder="Email" autocomplete="username">
+    <input id="pw" type="password" placeholder="Пароль" autocomplete="current-password">
+    <div class="row"><button id="go" style="flex:1">Войти</button></div>
+    <div id="err"></div>
+  </div>
+</div>
+
+<div id="app" class="hide">
+  <header><h1>Мои пары — устройства</h1><button class="sec" id="out">Выйти</button></header>
+  <main>
+    <div class="stats">
+      <div class="card"><b id="sAll">0</b><span class="mu">установок</span></div>
+      <div class="card"><b id="sOn">0</b><span class="mu">онлайн (2 ч)</span></div>
+      <div class="card"><b id="sBlk">0</b><span class="mu">заблокировано</span></div>
+    </div>
+    <div id="list"></div>
+  </main>
+</div>
+
+<script>
+// Загрузка Firebase с запасными источниками
+function loadScript(u){return new Promise((ok,no)=>{const e=document.createElement('script');e.src=u;e.onload=ok;e.onerror=()=>no();document.head.appendChild(e);});}
+async function loadPart(n){
+  const urls=[
+    `https://www.gstatic.com/firebasejs/10.12.2/firebase-${n}-compat.js`,
+    `https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-${n}-compat.min.js`,
+    `https://cdn.jsdelivr.net/npm/firebase@10.12.2/firebase-${n}-compat.js`];
+  for(const u of urls){try{await loadScript(u);return;}catch(e){}}
+  throw new Error(n);
+}
+(async()=>{
+  try{ await loadPart('app'); await Promise.all([loadPart('auth'),loadPart('firestore')]); }
+  catch(e){
+    document.getElementById('err').textContent='Не удалось загрузить Firebase. Откройте страницу в обычном браузере (Chrome) по ссылке с хостинга, а не во встроенном просмотрщике файлов.';
+    return;
+  }
+  start();
+})();
+function start(){
+firebase.initializeApp({
+  apiKey: "AIzaSyCepF0hMWqI_nPLHVyIDuWPPx8863WeXME",
+  authDomain: "pary-ffee7.firebaseapp.com",
+  projectId: "pary-ffee7",
+  appId: "1:102832181593:android:d6ac9b5e579aacf9e1bc48"
+});
+const auth = firebase.auth(), db = firebase.firestore();
+const $ = id => document.getElementById(id);
+let devices = {}, controls = {}, unsubs = [];
+
+$('go').onclick = async () => {
+  $('err').textContent = '';
+  try { await auth.signInWithEmailAndPassword($('em').value.trim(), $('pw').value); }
+  catch (e) { $('err').textContent = 'Ошибка входа: ' + e.code; }
+};
+$('pw').onkeydown = e => { if (e.key === 'Enter') $('go').click(); };
+$('out').onclick = () => auth.signOut();
+
+auth.onAuthStateChanged(u => {
+  unsubs.forEach(f => f()); unsubs = [];
+  $('login').classList.toggle('hide', !!u);
+  $('app').classList.toggle('hide', !u);
+  if (!u) return;
+  unsubs.push(db.collection('devices').onSnapshot(s => {
+    devices = {}; s.forEach(d => devices[d.id] = d.data()); render();
+  }, e => alert('Нет доступа к devices: ' + e.code + '\nВойдите под почтой администратора.')));
+  unsubs.push(db.collection('controls').onSnapshot(s => {
+    controls = {}; s.forEach(d => controls[d.id] = d.data()); render();
+  }));
+});
+
+const fmt = t => t && t.toDate ? t.toDate().toLocaleString('ru-RU', {day:'2-digit',month:'2-digit',year:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—';
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function render() {
+  // не перерисовываем, пока админ печатает текст уведомления
+  if (document.activeElement && document.activeElement.tagName === 'TEXTAREA') return;
+  const ids = Object.keys(devices).sort((a, b) =>
+    (devices[b].lastSeen?.toMillis?.() || 0) - (devices[a].lastSeen?.toMillis?.() || 0));
+  const now = Date.now();
+  let on = 0, blk = 0;
+  $('list').innerHTML = ids.map(id => {
+    const d = devices[id], c = controls[id] || {};
+    const online = d.lastSeen && now - d.lastSeen.toMillis() < 2 * 3600e3;
+    if (online) on++; if (c.blocked) blk++;
+    return `<div class="card">
+      <div class="top">
+        <div><div class="name">${esc(d.model)}</div>
+          <div class="mu">v${esc(d.appVersion)} · установлено ${fmt(d.installedAt)}</div>
+          <div class="mu">был(а) в сети ${fmt(d.lastSeen)}</div>
+          <div class="mu" style="font-size:11px">${esc(id)}</div></div>
+        <span class="badge ${c.blocked ? 'blk' : 'on'}">${c.blocked ? 'заблокирован' : (online ? 'онлайн' : 'активен')}</span>
+      </div>
+      ${c.notifyText ? `<div class="mu" style="margin-top:8px">⏳ Ждёт показа: «${esc(c.notifyText)}»</div>` : ''}
+      <textarea rows="2" id="t-${id}" placeholder="Текст уведомления (с кнопкой «Закрыть»)"></textarea>
+      <div class="row">
+        <button data-act="notify" data-id="${id}">Отправить уведомление</button>
+        ${c.notifyText ? `<button class="sec" data-act="cancel" data-id="${id}">Отменить</button>` : ''}
+        <button class="${c.blocked ? 'grn' : 'red'}" data-act="block" data-id="${id}">${c.blocked ? 'Разблокировать' : 'Заблокировать'}</button>
+      </div></div>`;
+  }).join('') || '<div class="card mu">Пока нет ни одного устройства.</div>';
+  $('sAll').textContent = ids.length; $('sOn').textContent = on; $('sBlk').textContent = blk;
+}
+
+$('list').onclick = async e => {
+  const b = e.target.closest('button[data-act]'); if (!b) return;
+  const id = b.dataset.id, ref = db.collection('controls').doc(id);
+  b.disabled = true;
+  try {
+    if (b.dataset.act === 'block') {
+      await ref.set({ blocked: !(controls[id] && controls[id].blocked) }, { merge: true });
+    } else if (b.dataset.act === 'notify') {
+      const text = $('t-' + id).value.trim();
+      if (!text) { alert('Введите текст'); b.disabled = false; return; }
+      await ref.set({ notifyText: text, notifyId: String(Date.now()) }, { merge: true });
+    } else if (b.dataset.act === 'cancel') {
+      await ref.update({ notifyText: firebase.firestore.FieldValue.delete(), notifyId: firebase.firestore.FieldValue.delete() });
+    }
+  } catch (err) { alert('Ошибка: ' + err.code); }
+  b.disabled = false; render();
+};
+setInterval(render, 60000);
+}
+</script>
+</body>
+</html>
