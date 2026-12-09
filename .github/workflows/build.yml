@@ -2871,16 +2871,6 @@ jobs:
               private val DOW_SHORT = listOf("вс", "пн", "вт", "ср", "чт", "пт", "сб")
               private val MON_SHORT = listOf("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
 
-              // свайп влево — экран загрузки расписания из txt
-              private val swipe by lazy {
-                  Swipe(resources.displayMetrics.density, { openImport() }, { })
-              }
-
-              override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                  val w = findViewById<View>(R.id.welcome)
-                  if (w == null || w.visibility != View.VISIBLE) swipe.feed(ev)
-                  return super.dispatchTouchEvent(ev)
-              }
 
               // Исправить тип текущей недели. Дальше недели чередуются сами.
               private fun setWeek(numerator: Boolean) {
@@ -2913,9 +2903,15 @@ jobs:
                   findViewById<View>(R.id.btnPrev).setOnClickListener { stepDay(-1) }
                   findViewById<View>(R.id.btnNext).setOnClickListener { stepDay(1) }
                   findViewById<View>(R.id.dayLabel).setOnClickListener { viewDay = null; render() }
-                  findViewById<View>(R.id.btnEdit).setOnClickListener {
+                  findViewById<View>(R.id.btnAddManual).setOnClickListener {
                       startActivity(Intent(this, EditorActivity::class.java))
                   }
+                  findViewById<View>(R.id.btnAddTxt).setOnClickListener { openImport() }
+                  findViewById<View>(R.id.btnAllNum).setOnClickListener { allWk = 'n'; renderAll() }
+                  findViewById<View>(R.id.btnAllDen).setOnClickListener { allWk = 'd'; renderAll() }
+                  val navIds = intArrayOf(R.id.navHome, R.id.navAll, R.id.navAdd, R.id.navSet)
+                  for (k in navIds.indices) findViewById<View>(navIds[k]).setOnClickListener { showTab(k) }
+                  showTab(0)
                   findViewById<EditText>(R.id.etName).setOnEditorActionListener { _, _, _ -> saveName(); true }
                   // тап по приветствию — сменить имя
                   findViewById<View>(R.id.greet).setOnClickListener { showWelcome() }
@@ -3313,6 +3309,93 @@ jobs:
               }
 
               private fun render() {
+                  renderHome()
+                  if (tab == 1) renderAll()
+              }
+
+              // ----- нижнее меню: Главная · Все пары · Добавить · Настройки -----
+              private var tab = 0
+              private var allWk = 'n'
+              private var allInit = false
+
+              private fun showTab(i: Int) {
+                  tab = i
+                  val pages = intArrayOf(R.id.pageHome, R.id.pageAll, R.id.pageAdd, R.id.pageSettings)
+                  val navs = intArrayOf(R.id.navHome, R.id.navAll, R.id.navAdd, R.id.navSet)
+                  val icons = intArrayOf(R.id.icHome, R.id.icAll, R.id.icAdd, R.id.icSet)
+                  val labels = intArrayOf(R.id.lbHome, R.id.lbAll, R.id.lbAdd, R.id.lbSet)
+                  val res = intArrayOf(R.drawable.ic_nav_home, R.drawable.ic_nav_all, R.drawable.ic_nav_add, R.drawable.ic_nav_settings)
+                  for (k in 0..3) {
+                      val on = k == i
+                      val col = if (on) 0xFF4A9DF5.toInt() else Color.WHITE
+                      findViewById<View>(pages[k]).visibility = if (on) View.VISIBLE else View.GONE
+                      findViewById<View>(navs[k]).setBackgroundResource(if (on) R.drawable.nav_sel else 0)
+                      findViewById<ImageView>(icons[k]).apply { setImageResource(res[k]); setColorFilter(col) }
+                      findViewById<TextView>(labels[k]).setTextColor(col)
+                  }
+                  if (i == 1) renderAll()
+              }
+
+              override fun onBackPressed() {
+                  if (tab != 0) showTab(0) else super.onBackPressed()
+              }
+
+              // Все пары: расписание на неделю, сверху выбор числителя / знаменателя
+              private fun renderAll() {
+                  val today = LocalDate.now()
+                  if (!allInit) {
+                      allWk = if (isNumerator(today)) 'n' else 'd'
+                      allInit = true
+                  }
+                  val nSel = allWk == 'n'
+                  findViewById<TextView>(R.id.btnAllNum).apply {
+                      setBackgroundResource(if (nSel) R.drawable.row_current else R.drawable.row_card)
+                      setTextColor(if (nSel) cMain else cSub)
+                  }
+                  findViewById<TextView>(R.id.btnAllDen).apply {
+                      setBackgroundResource(if (!nSel) R.drawable.row_current else R.drawable.row_card)
+                      setTextColor(if (!nSel) cMain else cSub)
+                  }
+                  val names = arrayOf("Воскресенье", "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота")
+                  val list = findViewById<LinearLayout>(R.id.allList)
+                  list.removeAllViews()
+                  val inf = LayoutInflater.from(this)
+                  val curWeek = isNumerator(today) == nSel
+                  for (d in intArrayOf(1, 2, 3, 4, 5, 6, 0)) {
+                      val ds = CLASSES.filter { it.day == d && (it.wk == allWk || (it.wk != 'n' && it.wk != 'd')) }.sortedBy { it.start }
+                      if (ds.isEmpty() && d == 0) continue
+                      val isToday = curWeek && today.dayOfWeek.value % 7 == d
+                      val h = TextView(this)
+                      h.text = (names[d] + (if (isToday) " · сегодня" else "")).uppercase()
+                      h.setTextColor(if (isToday) 0xFF4A9DF5.toInt() else 0x99FFFFFF.toInt())
+                      h.textSize = 11f
+                      h.letterSpacing = 0.08f
+                      h.setTypeface(h.typeface, android.graphics.Typeface.BOLD)
+                      val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                      lp.topMargin = dp(18)
+                      lp.bottomMargin = dp(8)
+                      list.addView(h, lp)
+                      if (ds.isEmpty()) {
+                          val e = TextView(this)
+                          e.text = "Пар нет"
+                          e.setTextColor(cDim)
+                          e.textSize = 14f
+                          list.addView(e)
+                      }
+                      for (c in ds) {
+                          val row = inf.inflate(R.layout.item_class, list, false)
+                          row.setBackgroundResource(if (isToday) R.drawable.row_card else R.drawable.row_card)
+                          row.findViewById<TextView>(R.id.rStart).apply { text = c.start; setTextColor(cMain) }
+                          row.findViewById<TextView>(R.id.rEnd).apply { text = c.end; setTextColor(cSub) }
+                          row.findViewById<TextView>(R.id.rTitle).apply { text = c.title; setTextColor(cMain) }
+                          row.findViewById<TextView>(R.id.rRoom).apply { text = c.room; setTextColor(cSub) }
+                          row.setOnClickListener { ClassEditor.show(this, c, c.day) { changed() } }
+                          list.addView(row)
+                      }
+                  }
+              }
+
+              private fun renderHome() {
                   val now = LocalDateTime.now()
                   val today = now.toLocalDate()
                   val loc = Locale("ru")
@@ -3396,9 +3479,8 @@ jobs:
                   val has = Widgets.anyInstalled(this)
                   findViewById<TextView>(R.id.btnAdd).text = if (has) "Добавить ещё один виджет" else "Добавить виджет на экран"
                   findViewById<TextView>(R.id.hint).text =
-                      if (has) "Виджет уже на экране. Тап по нему переключает главный экран и список пар. Тап по приветствию — сменить имя. Тап по паре в списке — замена на день, правка, удаление."
+                      if (has) "Виджет уже на экране. Тап по нему переключает главный экран и список пар. Тап по приветствию на главной — сменить имя. Тап по паре на главной — замена на день, правка, удаление."
                       else "Нажми кнопку и подтверди — виджет появится на рабочем столе."
-                  findViewById<TextView>(R.id.hint).append("\n\n← Свайп влево: загрузить расписание из txt-файла")
 
                   findViewById<TextView>(R.id.btnCity).text = "📍  Город для погоды: " + Weather.city(this)
                   findViewById<TextView>(R.id.btnTheme).text = "🎨  Тема виджета: " +
@@ -3441,295 +3523,581 @@ jobs:
                   android:layout_height="match_parent"
                   android:scaleType="centerCrop" />
 
-              <ScrollView
+              <LinearLayout
                   android:layout_width="match_parent"
                   android:layout_height="match_parent"
-                  android:fillViewport="true"
-                  android:scrollbars="none">
+                  android:orientation="vertical">
+
+                  <FrameLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="1">
+
+                      <ScrollView
+                          android:id="@+id/pageHome"
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:fillViewport="true"
+                          android:scrollbars="none"
+                          android:visibility="visible">
+
+                          <LinearLayout
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:orientation="vertical"
+                              android:padding="20dp">
+
+                                      <TextView
+                                          android:id="@+id/greet"
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:ellipsize="end"
+                                          android:fontFamily="sans-serif-light"
+                                          android:includeFontPadding="false"
+                                          android:maxLines="2"
+                                          android:text="Мои пары"
+                                          android:textColor="#FFFFFF"
+                                          android:textSize="30sp" />
+
+                                      <TextView
+                                          android:id="@+id/date"
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:layout_marginTop="6dp"
+                                          android:includeFontPadding="false"
+                                          android:textColor="#B3FFFFFF"
+                                          android:textSize="14sp" />
+
+                                      <TextView
+                                          android:id="@+id/weather"
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:layout_marginTop="4dp"
+                                          android:includeFontPadding="false"
+                                          android:textColor="#D9FFFFFF"
+                                          android:textSize="14sp" />
+
+                                      <TextView
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:layout_marginTop="20dp"
+                                          android:includeFontPadding="false"
+                                          android:letterSpacing="0.08"
+                                          android:text="СЕЙЧАС НЕДЕЛЯ"
+                                          android:textColor="#99FFFFFF"
+                                          android:textSize="11sp"
+                                          android:textStyle="bold" />
+
+                                      <LinearLayout
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:layout_marginTop="8dp"
+                                          android:orientation="horizontal">
+
+                                          <TextView
+                                              android:id="@+id/btnNum"
+                                              android:layout_width="0dp"
+                                              android:layout_height="wrap_content"
+                                              android:layout_weight="1"
+                                              android:clickable="true"
+                                              android:focusable="true"
+                                              android:gravity="center"
+                                              android:minHeight="46dp"
+                                              android:text="Числитель"
+                                              android:textSize="14sp"
+                                              android:textStyle="bold" />
+
+                                          <TextView
+                                              android:id="@+id/btnDen"
+                                              android:layout_width="0dp"
+                                              android:layout_height="wrap_content"
+                                              android:layout_marginStart="8dp"
+                                              android:layout_weight="1"
+                                              android:clickable="true"
+                                              android:focusable="true"
+                                              android:gravity="center"
+                                              android:minHeight="46dp"
+                                              android:text="Знаменатель"
+                                              android:textSize="14sp"
+                                              android:textStyle="bold" />
+                                      </LinearLayout>
+
+                                      <TextView
+                                          android:id="@+id/lbl"
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:layout_marginTop="24dp"
+                                          android:layout_marginBottom="8dp"
+                                          android:includeFontPadding="false"
+                                          android:letterSpacing="0.08"
+                                          android:textColor="#99FFFFFF"
+                                          android:textSize="11sp"
+                                          android:textStyle="bold" />
+
+                                      <LinearLayout
+                                          android:id="@+id/card"
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:background="@drawable/row_current"
+                                          android:orientation="vertical"
+                                          android:padding="16dp">
+
+                                          <TextView
+                                              android:id="@+id/tTime"
+                                              android:layout_width="match_parent"
+                                              android:layout_height="wrap_content"
+                                              android:includeFontPadding="false"
+                                              android:textColor="#FFFFFF"
+                                              android:textSize="15sp"
+                                              android:textStyle="bold" />
+
+                                          <TextView
+                                              android:id="@+id/tTitle"
+                                              android:layout_width="match_parent"
+                                              android:layout_height="wrap_content"
+                                              android:layout_marginTop="6dp"
+                                              android:includeFontPadding="false"
+                                              android:textColor="#FFFFFF"
+                                              android:textSize="19sp"
+                                              android:textStyle="bold" />
+
+                                          <TextView
+                                              android:id="@+id/tRoom"
+                                              android:layout_width="match_parent"
+                                              android:layout_height="wrap_content"
+                                              android:layout_marginTop="6dp"
+                                              android:includeFontPadding="false"
+                                              android:textColor="#B3FFFFFF"
+                                              android:textSize="13sp" />
+                                      </LinearLayout>
+
+                                      <LinearLayout
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:layout_marginTop="20dp"
+                                          android:layout_marginBottom="8dp"
+                                          android:gravity="center_vertical"
+                                          android:orientation="horizontal">
+
+                                          <TextView
+                                              android:id="@+id/btnPrev"
+                                              android:layout_width="44dp"
+                                              android:layout_height="38dp"
+                                              android:background="@drawable/row_card"
+                                              android:clickable="true"
+                                              android:focusable="true"
+                                              android:gravity="center"
+                                              android:text="‹"
+                                              android:textColor="#FFFFFF"
+                                              android:textSize="22sp" />
+
+                                          <TextView
+                                              android:id="@+id/dayLabel"
+                                              android:layout_width="0dp"
+                                              android:layout_height="38dp"
+                                              android:layout_weight="1"
+                                              android:clickable="true"
+                                              android:focusable="true"
+                                              android:gravity="center"
+                                              android:includeFontPadding="false"
+                                              android:letterSpacing="0.08"
+                                              android:textColor="#99FFFFFF"
+                                              android:textSize="11sp"
+                                              android:textStyle="bold" />
+
+                                          <TextView
+                                              android:id="@+id/btnNext"
+                                              android:layout_width="44dp"
+                                              android:layout_height="38dp"
+                                              android:background="@drawable/row_card"
+                                              android:clickable="true"
+                                              android:focusable="true"
+                                              android:gravity="center"
+                                              android:text="›"
+                                              android:textColor="#FFFFFF"
+                                              android:textSize="22sp" />
+                                      </LinearLayout>
+
+                                      <LinearLayout
+                                          android:id="@+id/list"
+                                          android:layout_width="match_parent"
+                                          android:layout_height="wrap_content"
+                                          android:orientation="vertical" />
+
+                          </LinearLayout>
+                      </ScrollView>
+
+                      <ScrollView
+                          android:id="@+id/pageAll"
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:fillViewport="true"
+                          android:scrollbars="none"
+                          android:visibility="gone">
+
+                          <LinearLayout
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:orientation="vertical"
+                              android:padding="20dp">
+
+                              <TextView
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:fontFamily="sans-serif-light"
+                                  android:includeFontPadding="false"
+                                  android:text="Все пары"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="30sp" />
+
+                              <LinearLayout
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="16dp"
+                                  android:orientation="horizontal">
+                                  <TextView
+                                      android:id="@+id/btnAllNum"
+                                      android:layout_width="0dp"
+                                      android:layout_height="wrap_content"
+                                      android:layout_weight="1"
+                                      android:layout_marginStart="0dp"
+                                      android:clickable="true"
+                                      android:focusable="true"
+                                      android:gravity="center"
+                                      android:minHeight="46dp"
+                                      android:text="Числитель"
+                                      android:textSize="14sp"
+                                      android:textStyle="bold" />
+                                  <TextView
+                                      android:id="@+id/btnAllDen"
+                                      android:layout_width="0dp"
+                                      android:layout_height="wrap_content"
+                                      android:layout_weight="1"
+                                      android:layout_marginStart="8dp"
+                                      android:clickable="true"
+                                      android:focusable="true"
+                                      android:gravity="center"
+                                      android:minHeight="46dp"
+                                      android:text="Знаменатель"
+                                      android:textSize="14sp"
+                                      android:textStyle="bold" />
+                              </LinearLayout>
+
+                              <LinearLayout
+                                  android:id="@+id/allList"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:orientation="vertical" />
+
+                              <TextView
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="16dp"
+                                  android:gravity="center"
+                                  android:includeFontPadding="false"
+                                  android:text="Тап по паре — изменить или удалить"
+                                  android:textColor="#80FFFFFF"
+                                  android:textSize="12sp" />
+
+                          </LinearLayout>
+                      </ScrollView>
+
+                      <ScrollView
+                          android:id="@+id/pageAdd"
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:fillViewport="true"
+                          android:scrollbars="none"
+                          android:visibility="gone">
+
+                          <LinearLayout
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:orientation="vertical"
+                              android:padding="20dp">
+
+                              <TextView
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:fontFamily="sans-serif-light"
+                                  android:includeFontPadding="false"
+                                  android:text="Добавить пары"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="30sp" />
+
+                              <TextView
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="8dp"
+                                  android:includeFontPadding="false"
+                                  android:text="Выбери, как внести расписание"
+                                  android:textColor="#B3FFFFFF"
+                                  android:textSize="14sp" />
+                              <TextView
+                                  android:id="@+id/btnAddManual"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="24dp"
+                                  android:background="@drawable/row_current"
+                                  android:clickable="true"
+                                  android:focusable="true"
+                                  android:gravity="center"
+                                  android:minHeight="52dp"
+                                  android:paddingHorizontal="12dp"
+                                  android:text="✍️  Вручную: добавить и изменить пары"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="15sp"
+                                  android:textStyle="bold" />
+                              <TextView
+                                  android:id="@+id/btnAddTxt"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="12dp"
+                                  android:background="@drawable/row_card"
+                                  android:clickable="true"
+                                  android:focusable="true"
+                                  android:gravity="center"
+                                  android:minHeight="52dp"
+                                  android:paddingHorizontal="12dp"
+                                  android:text="📄  Загрузить из txt-файла"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="15sp"
+                                  android:textStyle="bold" />
+
+                          </LinearLayout>
+                      </ScrollView>
+
+                      <ScrollView
+                          android:id="@+id/pageSettings"
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:fillViewport="true"
+                          android:scrollbars="none"
+                          android:visibility="gone">
+
+                          <LinearLayout
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:orientation="vertical"
+                              android:padding="20dp">
+
+                              <TextView
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:fontFamily="sans-serif-light"
+                                  android:includeFontPadding="false"
+                                  android:text="Настройки"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="30sp" />
+                              <TextView
+                                  android:id="@+id/btnNotify"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="20dp"
+                                  android:background="@drawable/row_card"
+                                  android:clickable="true"
+                                  android:focusable="true"
+                                  android:gravity="center"
+                                  android:minHeight="52dp"
+                                  android:paddingHorizontal="12dp"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="15sp"
+                                  android:textStyle="bold" />
+                              <TextView
+                                  android:id="@+id/btnCity"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="10dp"
+                                  android:background="@drawable/row_card"
+                                  android:clickable="true"
+                                  android:focusable="true"
+                                  android:gravity="center"
+                                  android:minHeight="52dp"
+                                  android:paddingHorizontal="12dp"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="15sp"
+                                  android:textStyle="bold" />
+                              <TextView
+                                  android:id="@+id/btnTheme"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="10dp"
+                                  android:background="@drawable/row_card"
+                                  android:clickable="true"
+                                  android:focusable="true"
+                                  android:gravity="center"
+                                  android:minHeight="52dp"
+                                  android:paddingHorizontal="12dp"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="15sp"
+                                  android:textStyle="bold" />
+                              <TextView
+                                  android:id="@+id/btnHolidays"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="10dp"
+                                  android:background="@drawable/row_card"
+                                  android:clickable="true"
+                                  android:focusable="true"
+                                  android:gravity="center"
+                                  android:minHeight="52dp"
+                                  android:paddingHorizontal="12dp"
+                                  android:text="Каникулы и праздники"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="15sp"
+                                  android:textStyle="bold" />
+                              <TextView
+                                  android:id="@+id/btnAdd"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="10dp"
+                                  android:background="@drawable/row_current"
+                                  android:clickable="true"
+                                  android:focusable="true"
+                                  android:gravity="center"
+                                  android:minHeight="52dp"
+                                  android:paddingHorizontal="12dp"
+                                  android:textColor="#FFFFFF"
+                                  android:textSize="15sp"
+                                  android:textStyle="bold" />
+
+                              <TextView
+                                  android:id="@+id/hint"
+                                  android:layout_width="match_parent"
+                                  android:layout_height="wrap_content"
+                                  android:layout_marginTop="10dp"
+                                  android:gravity="center"
+                                  android:includeFontPadding="false"
+                                  android:textColor="#80FFFFFF"
+                                  android:textSize="12sp" />
+
+                          </LinearLayout>
+                      </ScrollView>
+                  </FrameLayout>
 
                   <LinearLayout
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content"
-                      android:orientation="vertical"
-                      android:padding="20dp">
-
-                      <TextView
-                          android:id="@+id/greet"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:ellipsize="end"
-                          android:fontFamily="sans-serif-light"
-                          android:includeFontPadding="false"
-                          android:maxLines="2"
-                          android:text="Мои пары"
-                          android:textColor="#FFFFFF"
-                          android:textSize="30sp" />
-
-                      <TextView
-                          android:id="@+id/date"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="6dp"
-                          android:includeFontPadding="false"
-                          android:textColor="#B3FFFFFF"
-                          android:textSize="14sp" />
-
-                      <TextView
-                          android:id="@+id/weather"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="4dp"
-                          android:includeFontPadding="false"
-                          android:textColor="#D9FFFFFF"
-                          android:textSize="14sp" />
-
-                      <TextView
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="20dp"
-                          android:includeFontPadding="false"
-                          android:letterSpacing="0.08"
-                          android:text="СЕЙЧАС НЕДЕЛЯ"
-                          android:textColor="#99FFFFFF"
-                          android:textSize="11sp"
-                          android:textStyle="bold" />
+                      android:layout_marginHorizontal="14dp"
+                      android:layout_marginTop="4dp"
+                      android:layout_marginBottom="10dp"
+                      android:background="@drawable/nav_bg"
+                      android:orientation="horizontal"
+                      android:padding="4dp">
 
                       <LinearLayout
-                          android:layout_width="match_parent"
+                          android:id="@+id/navHome"
+                          android:layout_width="0dp"
                           android:layout_height="wrap_content"
-                          android:layout_marginTop="8dp"
-                          android:orientation="horizontal">
-
-                          <TextView
-                              android:id="@+id/btnNum"
-                              android:layout_width="0dp"
-                              android:layout_height="wrap_content"
-                              android:layout_weight="1"
-                              android:clickable="true"
-                              android:focusable="true"
-                              android:gravity="center"
-                              android:minHeight="46dp"
-                              android:text="Числитель"
-                              android:textSize="14sp"
-                              android:textStyle="bold" />
-
-                          <TextView
-                              android:id="@+id/btnDen"
-                              android:layout_width="0dp"
-                              android:layout_height="wrap_content"
-                              android:layout_marginStart="8dp"
-                              android:layout_weight="1"
-                              android:clickable="true"
-                              android:focusable="true"
-                              android:gravity="center"
-                              android:minHeight="46dp"
-                              android:text="Знаменатель"
-                              android:textSize="14sp"
-                              android:textStyle="bold" />
-                      </LinearLayout>
-
-                      <TextView
-                          android:id="@+id/lbl"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="24dp"
-                          android:layout_marginBottom="8dp"
-                          android:includeFontPadding="false"
-                          android:letterSpacing="0.08"
-                          android:textColor="#99FFFFFF"
-                          android:textSize="11sp"
-                          android:textStyle="bold" />
-
-                      <LinearLayout
-                          android:id="@+id/card"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:background="@drawable/row_current"
+                          android:layout_weight="1"
+                          android:layout_margin="2dp"
+                          android:clickable="true"
+                          android:focusable="true"
+                          android:gravity="center"
                           android:orientation="vertical"
-                          android:padding="16dp">
+                          android:paddingVertical="8dp">
+
+                          <ImageView
+                              android:id="@+id/icHome"
+                              android:layout_width="26dp"
+                              android:layout_height="26dp" />
 
                           <TextView
-                              android:id="@+id/tTime"
-                              android:layout_width="match_parent"
+                              android:id="@+id/lbHome"
+                              android:layout_width="wrap_content"
                               android:layout_height="wrap_content"
+                              android:layout_marginTop="2dp"
                               android:includeFontPadding="false"
-                              android:textColor="#FFFFFF"
-                              android:textSize="15sp"
+                              android:text="Главная"
+                              android:textSize="12sp"
                               android:textStyle="bold" />
-
-                          <TextView
-                              android:id="@+id/tTitle"
-                              android:layout_width="match_parent"
-                              android:layout_height="wrap_content"
-                              android:layout_marginTop="6dp"
-                              android:includeFontPadding="false"
-                              android:textColor="#FFFFFF"
-                              android:textSize="19sp"
-                              android:textStyle="bold" />
-
-                          <TextView
-                              android:id="@+id/tRoom"
-                              android:layout_width="match_parent"
-                              android:layout_height="wrap_content"
-                              android:layout_marginTop="6dp"
-                              android:includeFontPadding="false"
-                              android:textColor="#B3FFFFFF"
-                              android:textSize="13sp" />
                       </LinearLayout>
 
                       <LinearLayout
-                          android:layout_width="match_parent"
+                          android:id="@+id/navAll"
+                          android:layout_width="0dp"
                           android:layout_height="wrap_content"
-                          android:layout_marginTop="20dp"
-                          android:layout_marginBottom="8dp"
-                          android:gravity="center_vertical"
-                          android:orientation="horizontal">
+                          android:layout_weight="1"
+                          android:layout_margin="2dp"
+                          android:clickable="true"
+                          android:focusable="true"
+                          android:gravity="center"
+                          android:orientation="vertical"
+                          android:paddingVertical="8dp">
+
+                          <ImageView
+                              android:id="@+id/icAll"
+                              android:layout_width="26dp"
+                              android:layout_height="26dp" />
 
                           <TextView
-                              android:id="@+id/btnPrev"
-                              android:layout_width="44dp"
-                              android:layout_height="38dp"
-                              android:background="@drawable/row_card"
-                              android:clickable="true"
-                              android:focusable="true"
-                              android:gravity="center"
-                              android:text="‹"
-                              android:textColor="#FFFFFF"
-                              android:textSize="22sp" />
-
-                          <TextView
-                              android:id="@+id/dayLabel"
-                              android:layout_width="0dp"
-                              android:layout_height="38dp"
-                              android:layout_weight="1"
-                              android:clickable="true"
-                              android:focusable="true"
-                              android:gravity="center"
+                              android:id="@+id/lbAll"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="2dp"
                               android:includeFontPadding="false"
-                              android:letterSpacing="0.08"
-                              android:textColor="#99FFFFFF"
-                              android:textSize="11sp"
+                              android:text="Все пары"
+                              android:textSize="12sp"
                               android:textStyle="bold" />
-
-                          <TextView
-                              android:id="@+id/btnNext"
-                              android:layout_width="44dp"
-                              android:layout_height="38dp"
-                              android:background="@drawable/row_card"
-                              android:clickable="true"
-                              android:focusable="true"
-                              android:gravity="center"
-                              android:text="›"
-                              android:textColor="#FFFFFF"
-                              android:textSize="22sp" />
                       </LinearLayout>
 
                       <LinearLayout
-                          android:id="@+id/list"
-                          android:layout_width="match_parent"
+                          android:id="@+id/navAdd"
+                          android:layout_width="0dp"
                           android:layout_height="wrap_content"
-                          android:orientation="vertical" />
-
-                      <TextView
-                          android:id="@+id/btnEdit"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="16dp"
-                          android:background="@drawable/row_card"
+                          android:layout_weight="1"
+                          android:layout_margin="2dp"
                           android:clickable="true"
                           android:focusable="true"
                           android:gravity="center"
-                          android:minHeight="52dp"
-                          android:text="Всё расписание · править · ＋"
-                          android:textColor="#FFFFFF"
-                          android:textSize="15sp"
-                          android:textStyle="bold" />
+                          android:orientation="vertical"
+                          android:paddingVertical="8dp">
 
-                      <TextView
-                          android:id="@+id/btnNotify"
-                          android:layout_width="match_parent"
+                          <ImageView
+                              android:id="@+id/icAdd"
+                              android:layout_width="26dp"
+                              android:layout_height="26dp" />
+
+                          <TextView
+                              android:id="@+id/lbAdd"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="2dp"
+                              android:includeFontPadding="false"
+                              android:text="Добавить"
+                              android:textSize="12sp"
+                              android:textStyle="bold" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:id="@+id/navSet"
+                          android:layout_width="0dp"
                           android:layout_height="wrap_content"
-                          android:layout_marginTop="10dp"
-                          android:background="@drawable/row_card"
+                          android:layout_weight="1"
+                          android:layout_margin="2dp"
                           android:clickable="true"
                           android:focusable="true"
                           android:gravity="center"
-                          android:minHeight="52dp"
-                          android:paddingHorizontal="12dp"
-                          android:textColor="#FFFFFF"
-                          android:textSize="15sp"
-                          android:textStyle="bold" />
+                          android:orientation="vertical"
+                          android:paddingVertical="8dp">
 
-                      <TextView
-                          android:id="@+id/btnCity"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="10dp"
-                          android:background="@drawable/row_card"
-                          android:clickable="true"
-                          android:focusable="true"
-                          android:gravity="center"
-                          android:minHeight="52dp"
-                          android:paddingHorizontal="12dp"
-                          android:textColor="#FFFFFF"
-                          android:textSize="15sp"
-                          android:textStyle="bold" />
+                          <ImageView
+                              android:id="@+id/icSet"
+                              android:layout_width="26dp"
+                              android:layout_height="26dp" />
 
-                      <TextView
-                          android:id="@+id/btnTheme"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="10dp"
-                          android:background="@drawable/row_card"
-                          android:clickable="true"
-                          android:focusable="true"
-                          android:gravity="center"
-                          android:minHeight="52dp"
-                          android:paddingHorizontal="12dp"
-                          android:textColor="#FFFFFF"
-                          android:textSize="15sp"
-                          android:textStyle="bold" />
-
-                      <TextView
-                          android:id="@+id/btnHolidays"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="10dp"
-                          android:background="@drawable/row_card"
-                          android:clickable="true"
-                          android:focusable="true"
-                          android:gravity="center"
-                          android:minHeight="52dp"
-                          android:text="Каникулы и праздники"
-                          android:textColor="#FFFFFF"
-                          android:textSize="15sp"
-                          android:textStyle="bold" />
-
-                      <TextView
-                          android:id="@+id/btnAdd"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="10dp"
-                          android:background="@drawable/row_current"
-                          android:clickable="true"
-                          android:focusable="true"
-                          android:gravity="center"
-                          android:minHeight="52dp"
-                          android:textColor="#FFFFFF"
-                          android:textSize="15sp"
-                          android:textStyle="bold" />
-
-                      <TextView
-                          android:id="@+id/hint"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_marginTop="10dp"
-                          android:gravity="center"
-                          android:includeFontPadding="false"
-                          android:textColor="#80FFFFFF"
-                          android:textSize="12sp" />
+                          <TextView
+                              android:id="@+id/lbSet"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:layout_marginTop="2dp"
+                              android:includeFontPadding="false"
+                              android:text="Настройки"
+                              android:textSize="12sp"
+                              android:textStyle="bold" />
+                      </LinearLayout>
                   </LinearLayout>
-              </ScrollView>
+              </LinearLayout>
 
               <!-- Первый запуск: знакомство -->
               <LinearLayout
@@ -3797,6 +4165,75 @@ jobs:
                       android:textStyle="bold" />
               </LinearLayout>
           </FrameLayout>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/nav_bg.xml')"
+          cat > 'app/src/main/res/drawable/nav_bg.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#F0232B38" />
+              <corners android:radius="34dp" />
+              <stroke android:width="1dp" android:color="#22FFFFFF" />
+          </shape>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/nav_sel.xml')"
+          cat > 'app/src/main/res/drawable/nav_sel.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#2E4A9DF5" />
+              <corners android:radius="30dp" />
+          </shape>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_home.xml')"
+          cat > 'app/src/main/res/drawable/ic_nav_home.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_all.xml')"
+          cat > 'app/src/main/res/drawable/ic_nav_all.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M20,13H3c-0.55,0 -1,0.45 -1,1v6c0,0.55 0.45,1 1,1h17c0.55,0 1,-0.45 1,-1v-6c0,-0.55 -0.45,-1 -1,-1zM20,3H3c-0.55,0 -1,0.45 -1,1v6c0,0.55 0.45,1 1,1h17c0.55,0 1,-0.45 1,-1V4c0,-0.55 -0.45,-1 -1,-1z" />
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_add.xml')"
+          cat > 'app/src/main/res/drawable/ic_nav_add.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M19,13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_settings.xml')"
+          cat > 'app/src/main/res/drawable/ic_nav_settings.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94c0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61L19.14,12.94zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6s3.6,1.62 3.6,3.6S13.98,15.6 12,15.6z" />
+          </vector>
           XEOF
           mkdir -p "$(dirname 'app/src/main/res/layout/item_class.xml')"
           cat > 'app/src/main/res/layout/item_class.xml' <<'XEOF'
