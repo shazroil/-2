@@ -47,6 +47,7 @@ jobs:
           cat > 'gradle.properties' <<'XEOF'
           org.gradle.jvmargs=-Xmx2g
           android.nonTransitiveRClass=true
+          android.useAndroidX=true
           kotlin.code.style=official
           XEOF
           mkdir -p "$(dirname 'app/build.gradle.kts')"
