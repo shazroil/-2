@@ -61,8 +61,25 @@ jobs:
                   applicationId = "com.example.pary"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  // номер сборки приходит из GitHub Actions: каждая новая версия больше предыдущей
+                  val vc = (project.findProperty("vCode") as String?)?.toIntOrNull() ?: 1
+                  versionCode = vc
+                  versionName = "1.$vc"
+              }
+
+              // Один и тот же ключ для каждой сборки — тогда APK ставится поверх старого без ошибки
+              signingConfigs {
+                  create("pary") {
+                      storeFile = file("pary.keystore")
+                      storePassword = "android"
+                      keyAlias = "pary"
+                      keyPassword = "android"
+                  }
+              }
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("pary")
+                  }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -77,6 +94,9 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
               <application
                   android:name=".App"
@@ -100,6 +120,15 @@ jobs:
                   <activity
                       android:name=".EditorActivity"
                       android:exported="false" />
+
+                  <receiver
+                      android:name=".NotifyReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
 
                   <receiver
                       android:name=".PairsWidget"
@@ -233,7 +262,12 @@ jobs:
           }
 
           // Пары дня с учётом замен: отменённые остаются в списке с пометкой cancelled
-          fun classesFor(d: LocalDate): List<Cls> = Overrides.apply(d, rawClassesFor(d))
+          // В праздники и на каникулах пар нет (см. Holidays)
+          fun classesFor(d: LocalDate): List<Cls> =
+              if (Holidays.reason(d) != null) emptyList() else Overrides.apply(d, rawClassesFor(d))
+
+          // На сколько дней вперёд ищем ближайшую пару (каникулы бывают долгими)
+          const val LOOKAHEAD = 60
 
           class DayState(
               val current: Cls?, val next: Cls?,
@@ -251,7 +285,7 @@ jobs:
               var later: Cls? = null
               var ld: LocalDate? = null
               if (nx == null) {
-                  for (k in 1..7) {
+                  for (k in 1..LOOKAHEAD) {
                       val d = today.plusDays(k.toLong())
                       val l = classesFor(d).filter { !it.cancelled }
                       if (l.isNotEmpty()) { later = l[0]; ld = d; break }
@@ -281,8 +315,7 @@ jobs:
           import java.net.URL
           import java.net.URLEncoder
 
-          // ===== НАСТРОЙКА ПОГОДЫ =====
-          // Впиши свой город (как называется на карте). Координаты найдутся сами.
+          // Город по умолчанию. Сменить можно в приложении: «Город для погоды».
           const val CITY = "Иркутск"
 
           object Weather {
@@ -290,6 +323,47 @@ jobs:
               private const val MAX_AGE = 20 * 60_000L
 
               class Info(val temp: Int, val code: Int)
+
+              class Place(val name: String, val label: String, val lat: Float, val lon: Float)
+
+              // Выбранный город
+              fun city(ctx: Context): String =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("want", CITY) ?: CITY
+
+              // Поиск города по названию (нужен интернет, вызывать НЕ из главного потока)
+              fun search(name: String): List<Place> {
+                  return try {
+                      val arr = JSONObject(
+                          get(
+                              "https://geocoding-api.open-meteo.com/v1/search?name=" +
+                                  URLEncoder.encode(name, "UTF-8") + "&count=5&language=ru"
+                          )
+                      ).optJSONArray("results") ?: return emptyList()
+                      val out = ArrayList<Place>()
+                      for (i in 0 until arr.length()) {
+                          val g = arr.getJSONObject(i)
+                          val n = g.getString("name")
+                          val adm = g.optString("admin1", "")
+                          val country = g.optString("country", "")
+                          val label = n + (if (adm.isNotEmpty()) " · $adm" else "") + (if (country.isNotEmpty()) ", $country" else "")
+                          out.add(Place(n, label, g.getDouble("latitude").toFloat(), g.getDouble("longitude").toFloat()))
+                      }
+                      out
+                  } catch (e: Exception) {
+                      emptyList()
+                  }
+              }
+
+              // Запомнить выбранный город; погода подгрузится заново
+              fun savePlace(ctx: Context, p: Place) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("want", p.name)
+                      .putString("city", p.name)
+                      .putFloat("lat", p.lat)
+                      .putFloat("lon", p.lon)
+                      .putLong("ts", 0L)
+                      .apply()
+              }
 
               fun cached(ctx: Context): Info? {
                   val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -317,15 +391,16 @@ jobs:
               fun refresh(ctx: Context): Boolean {
                   return try {
                       val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                      if (p.getString("city", "") != CITY || !p.contains("lat")) {
+                      val want = city(ctx)
+                      if (p.getString("city", "") != want || !p.contains("lat")) {
                           val g = JSONObject(
                               get(
                                   "https://geocoding-api.open-meteo.com/v1/search?name=" +
-                                      URLEncoder.encode(CITY, "UTF-8") + "&count=1&language=ru"
+                                      URLEncoder.encode(want, "UTF-8") + "&count=1&language=ru"
                               )
                           ).getJSONArray("results").getJSONObject(0)
                           p.edit()
-                              .putString("city", CITY)
+                              .putString("city", want)
                               .putFloat("lat", g.getDouble("latitude").toFloat())
                               .putFloat("lon", g.getDouble("longitude").toFloat())
                               .apply()
@@ -380,13 +455,17 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.net.Uri
+          import android.os.Build
           import android.widget.RemoteViews
+          import java.time.LocalDateTime
+          import java.time.ZoneId
 
           class PairsWidget : AppWidgetProvider() {
 
               override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
                   for (id in ids) mgr.updateAppWidget(id, build(ctx, mgr, id))
                   schedule(ctx)
+                  Notifier.reschedule(ctx)
                   loadWeatherAsync(ctx)
               }
 
@@ -401,6 +480,7 @@ jobs:
                       ACTION_REFRESH -> {
                           refreshData(ctx)
                           schedule(ctx)
+                          Notifier.reschedule(ctx) // расписание, замены или каникулы могли поменяться
                           loadWeatherAsync(ctx)
                           Widgets.refreshOthers(ctx) // маленькие виджеты и неделя обновляются вместе с главным
                       }
@@ -516,11 +596,43 @@ jobs:
                       )
                   }
 
-                  // Обновление раз в ~10 минут (точные будильники не нужны)
+                  // Следующее обновление — ровно на ближайшей границе: начало или конец любой пары,
+                  // смена времени суток для фона (6, 11, 16, 21 ч) или полночь.
+                  // Если ничего не наступает раньше, то через 30 минут (погода, замены).
+                  private fun nextTick(): Long {
+                      val now = LocalDateTime.now()
+                      var best = now.plusMinutes(30)
+                      fun cand(t: LocalDateTime) {
+                          if (t.isAfter(now) && t.isBefore(best)) best = t
+                      }
+                      val today = now.toLocalDate()
+                      for (k in 0..1) {
+                          val d = today.plusDays(k.toLong())
+                          for (c in classesFor(d)) {
+                              cand(d.atTime(c.startMin / 60, c.startMin % 60))
+                              cand(d.atTime(c.endMin / 60, c.endMin % 60))
+                          }
+                          for (h in intArrayOf(6, 11, 16, 21)) cand(d.atTime(h, 0))
+                      }
+                      cand(today.plusDays(1).atStartOfDay())
+                      // +1 секунда, чтобы часы системы точно перешли границу
+                      return best.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() + 1000L
+                  }
+
                   fun schedule(ctx: Context) {
-                      ctx.getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
-                          AlarmManager.RTC, System.currentTimeMillis() + 10 * 60_000L, refreshIntent(ctx)
-                      )
+                      val am = ctx.getSystemService(AlarmManager::class.java)
+                      val ms = nextTick()
+                      val pi = refreshIntent(ctx)
+                      try {
+                          // RTC (без пробуждения): на выключенном экране телефон не будим, обновимся при включении
+                          if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                              am.setExactAndAllowWhileIdle(AlarmManager.RTC, ms, pi)
+                          } else {
+                              am.setAndAllowWhileIdle(AlarmManager.RTC, ms, pi)
+                          }
+                      } catch (e: SecurityException) {
+                          am.setAndAllowWhileIdle(AlarmManager.RTC, ms, pi)
+                      }
                   }
               }
           }
@@ -617,8 +729,13 @@ jobs:
               fun dayName(day: LocalDate, today: LocalDate): String = when {
                   day == today -> "Сегодня"
                   day == today.plusDays(1) -> "Завтра"
-                  else -> ACC[day.dayOfWeek.value % 7]
+                  day.toEpochDay() - today.toEpochDay() in 2..6 -> ACC[day.dayOfWeek.value % 7]
+                  else -> dateShort(day)
               }
+
+              // «Пн, 11 янв»
+              fun dateShort(day: LocalDate): String =
+                  DOW[day.dayOfWeek.value % 7] + ", " + day.dayOfMonth + " " + MON[day.monthValue - 1]
 
               fun weatherInto(ctx: Context, rv: RemoteViews) {
                   val w = Weather.cached(ctx)
@@ -635,7 +752,7 @@ jobs:
               // ===== Экран 1: время, погода, текущая / ближайшая пара =====
               fun main(ctx: Context): RemoteViews {
                   val rv = RemoteViews(ctx.packageName, R.layout.page_main)
-                  rv.setImageViewResource(R.id.bgImage, Backgrounds.pick())
+                  Backgrounds.applyRv(ctx, rv, R.id.bgImage)
                   val now = LocalDateTime.now()
                   val today = now.toLocalDate()
 
@@ -644,6 +761,8 @@ jobs:
                   val st = stateAt(now)
                   var shown: Cls? = null
                   var label = ""
+                  var dayPrefix = ""
+                  val offToday = Holidays.reason(today)
                   if (st.current != null) {
                       shown = st.current
                       label = "Сейчас идёт"
@@ -652,20 +771,26 @@ jobs:
                       label = "Следующая пара"
                   } else if (st.later != null && st.laterDate != null) {
                       shown = st.later
-                      label = dayName(st.laterDate, today) + " · первая пара"
+                      if (offToday != null) {
+                          // праздник / каникулы: говорим «пар нет», а ближайшую пару показываем с датой
+                          label = offToday + " · пар нет"
+                          dayPrefix = dayName(st.laterDate, today) + " · "
+                      } else {
+                          label = dayName(st.laterDate, today) + " · первая пара"
+                      }
                   }
 
                   if (shown != null) {
                       rv.setViewVisibility(R.id.card, View.VISIBLE)
                       rv.setViewVisibility(R.id.tEmpty, View.GONE)
                       rv.setTextViewText(R.id.lbl, label.uppercase())
-                      rv.setTextViewText(R.id.tTime, shown.start + " – " + shown.end)
+                      rv.setTextViewText(R.id.tTime, dayPrefix + shown.start + " – " + shown.end)
                       rv.setTextViewText(R.id.tTitle, shown.title)
                       rv.setTextViewText(R.id.tRoom, shown.room + (if (shown.moved) " · замена" else ""))
                   } else {
                       rv.setViewVisibility(R.id.card, View.GONE)
                       rv.setViewVisibility(R.id.tEmpty, View.VISIBLE)
-                      rv.setTextViewText(R.id.lbl, "ПАР НЕТ")
+                      rv.setTextViewText(R.id.lbl, (if (offToday != null) "$offToday · пар нет" else "Пар нет").uppercase())
                   }
 
                   // Строка «Далее» — только пока идёт пара
@@ -697,7 +822,7 @@ jobs:
                   var day = today
                   var list = classesFor(today)
                   if (list.none { !it.cancelled && it.endMin > cm }) {
-                      for (k in 1..7) {
+                      for (k in 1..LOOKAHEAD) {
                           val d = today.plusDays(k.toLong())
                           val l = classesFor(d)
                           if (l.isNotEmpty()) { day = d; list = l; break }
@@ -720,19 +845,22 @@ jobs:
               // а размер текста подбирается под высоту одной карточки.
               fun day(ctx: Context, hDp: Int): RemoteViews {
                   val rv = RemoteViews(ctx.packageName, R.layout.page_day)
-                  rv.setImageViewResource(R.id.bgImage, Backgrounds.pick())
+                  Backgrounds.applyRv(ctx, rv, R.id.bgImage)
                   val d = dayData(LocalDateTime.now(), selectedDay(ctx))
                   val open = picker(ctx)
                   val week = if (isNumerator(d.day)) "числитель" else "знаменатель"
                   val n = d.list.size.coerceAtMost(SLOT.size)
                   val live = d.list.count { !it.cancelled }
                   val off = d.list.size - live
-                  val head = if (live == 0) headName(d.day, d.today) + (if (off > 0) " · пары отменены · " else " · пар нет · ") + week
+                  val hol = Holidays.reason(d.day)
+                  val head = if (hol != null) headName(d.day, d.today) + " · " + hol + " · пар нет"
+                  else if (live == 0) headName(d.day, d.today) + (if (off > 0) " · пары отменены · " else " · пар нет · ") + week
                   else headName(d.day, d.today) + " · " + live + " " + plural(live, arrayOf("пара", "пары", "пар")) +
                       (if (off > 0) " · отмен. $off" else "") + " · " + week
                   rv.setTextViewText(R.id.dayLabel, head.uppercase() + (if (open) "  ▴" else "  ▾"))
                   rv.setOnClickPendingIntent(R.id.dayLabel, PairsWidget.pickerPending(ctx))
                   rv.setViewVisibility(R.id.tEmpty2, if (n == 0) View.VISIBLE else View.GONE)
+                  rv.setTextViewText(R.id.tEmpty2, if (hol != null) "Пар нет\n" + hol else "Свободный день")
 
                   // Неделя, в которой лежит показанный день
                   rv.setViewVisibility(R.id.picker, if (open) View.VISIBLE else View.GONE)
@@ -1730,9 +1858,23 @@ jobs:
           cat > 'app/src/main/java/com/example/pary/Backgrounds.kt' <<'XEOF'
           package com.example.pary
 
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.ColorMatrix
+          import android.graphics.ColorMatrixColorFilter
+          import android.graphics.Matrix
+          import android.graphics.Paint
+          import android.media.ExifInterface
+          import android.net.Uri
+          import android.widget.RemoteViews
+          import java.io.File
+          import java.io.FileOutputStream
           import java.time.LocalDateTime
 
-          // Фон виджета по сезону и времени суток.
+          // Фон виджета: либо стандартный (по сезону и времени суток), либо своё фото.
+          // Своё фото можно дополнительно «подкрашивать» под время суток.
           // Зима: окт–фев, весна: мар–сен (лето и осень пока используют ближайший из двух сезонов).
           object Backgrounds {
               private val WINTER = intArrayOf(
@@ -1751,14 +1893,137 @@ jobs:
 
               private fun season(month: Int): IntArray = if (month in 3..9) SPRING else WINTER
 
-              fun pick(now: LocalDateTime = LocalDateTime.now()): Int {
-                  val part = when (now.hour) {
-                      in 6..10 -> 0
-                      in 11..15 -> 1
-                      in 16..20 -> 2
-                      else -> 3
+              // 0 утро (6–10), 1 день (11–15), 2 вечер (16–20), 3 ночь
+              fun part(hour: Int): Int = when (hour) {
+                  in 6..10 -> 0
+                  in 11..15 -> 1
+                  in 16..20 -> 2
+                  else -> 3
+              }
+
+              fun pick(now: LocalDateTime = LocalDateTime.now()): Int = season(now.monthValue)[part(now.hour)]
+
+              // ---------- своё фото ----------
+              private const val PREFS = "theme"
+              private const val FILE = "bg_custom.jpg"
+              private const val WIDGET_PIXELS = 450_000 // вес картинки в виджете: больше нельзя, система не пропустит
+
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+              fun customOn(ctx: Context): Boolean =
+                  prefs(ctx).getBoolean("custom", false) && File(ctx.filesDir, FILE).exists()
+
+              fun todOn(ctx: Context): Boolean = prefs(ctx).getBoolean("tod", true)
+
+              fun setTod(ctx: Context, v: Boolean) {
+                  prefs(ctx).edit().putBoolean("tod", v).apply()
+              }
+
+              fun clearCustom(ctx: Context) {
+                  File(ctx.filesDir, FILE).delete()
+                  prefs(ctx).edit().putBoolean("custom", false).apply()
+              }
+
+              // Сохраняет выбранное фото в память приложения (с поворотом по EXIF, не больше 1600 px)
+              fun setCustom(ctx: Context, uri: Uri): Boolean {
+                  try {
+                      val cr = ctx.contentResolver
+                      val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                      cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+                      if (o.outWidth <= 0 || o.outHeight <= 0) return false
+                      var s = 1
+                      while (maxOf(o.outWidth, o.outHeight) / (s * 2) >= 1600) s *= 2
+                      val o2 = BitmapFactory.Options().apply { inSampleSize = s }
+                      var bmp = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o2) } ?: return false
+                      val orient = try {
+                          cr.openInputStream(uri)?.use {
+                              ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                          } ?: ExifInterface.ORIENTATION_NORMAL
+                      } catch (e: Exception) {
+                          ExifInterface.ORIENTATION_NORMAL
+                      }
+                      val deg = when (orient) {
+                          ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                          ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                          ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                          else -> 0f
+                      }
+                      if (deg != 0f) {
+                          val m = Matrix().apply { postRotate(deg) }
+                          bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                      }
+                      FileOutputStream(File(ctx.filesDir, FILE)).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                      prefs(ctx).edit().putBoolean("custom", true).putLong("stamp", System.currentTimeMillis()).apply()
+                      synchronized(this) { cKey = ""; cBmp = null }
+                      return true
+                  } catch (e: Exception) {
+                      return false
                   }
-                  return season(now.monthValue)[part]
+              }
+
+              // Фильтры под время суток: насыщенность, яркость, цветной налёт
+              private val SAT = floatArrayOf(1.05f, 1.1f, 1.05f, 0.7f)
+              private val BRIGHT = floatArrayOf(0.95f, 1.0f, 0.8f, 0.5f)
+              private val TINT = intArrayOf(0x2EFFC690, 0x00000000, 0x55FF7A30, 0x66101C4A)
+
+              private fun filtered(src: Bitmap, part: Int): Bitmap {
+                  val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(out)
+                  val p = Paint(Paint.FILTER_BITMAP_FLAG)
+                  val cm = ColorMatrix()
+                  cm.setSaturation(SAT[part])
+                  val s = BRIGHT[part]
+                  cm.postConcat(ColorMatrix(floatArrayOf(
+                      s, 0f, 0f, 0f, 0f,
+                      0f, s, 0f, 0f, 0f,
+                      0f, 0f, s, 0f, 0f,
+                      0f, 0f, 0f, 1f, 0f
+                  )))
+                  p.colorFilter = ColorMatrixColorFilter(cm)
+                  c.drawBitmap(src, 0f, 0f, p)
+                  if (TINT[part] != 0) c.drawColor(TINT[part])
+                  return out
+              }
+
+              // Фото уменьшается до нужного веса; обрезку под размер виджета делает сам ImageView (centerCrop)
+              private fun load(ctx: Context, maxPixels: Int): Bitmap? {
+                  val f = File(ctx.filesDir, FILE)
+                  if (!f.exists()) return null
+                  val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                  BitmapFactory.decodeFile(f.path, o)
+                  if (o.outWidth <= 0) return null
+                  var s = 1
+                  while ((o.outWidth / (s * 2)).toLong() * (o.outHeight / (s * 2)) >= maxPixels) s *= 2
+                  val b = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s }) ?: return null
+                  val area = b.width.toLong() * b.height
+                  if (area <= maxPixels) return b
+                  val k = Math.sqrt(maxPixels.toDouble() / area)
+                  return Bitmap.createScaledBitmap(b, maxOf(1, (b.width * k).toInt()), maxOf(1, (b.height * k).toInt()), true)
+              }
+
+              private var cKey = ""
+              private var cBmp: Bitmap? = null
+
+              // Готовая картинка (с фильтром или без). Одна и та же для всех виджетов, пока не сменилась часть суток.
+              @Synchronized
+              private fun custom(ctx: Context): Bitmap? {
+                  if (!customOn(ctx)) return null
+                  val p = prefs(ctx)
+                  val part = if (p.getBoolean("tod", true)) part(LocalDateTime.now().hour) else -1
+                  val key = p.getLong("stamp", 0L).toString() + "|" + part
+                  val have = cBmp
+                  if (key == cKey && have != null) return have
+                  val base = load(ctx, WIDGET_PIXELS) ?: return null
+                  val out = if (part >= 0) filtered(base, part) else base
+                  cKey = key
+                  cBmp = out
+                  return out
+              }
+
+              // Фон для RemoteViews виджета
+              fun applyRv(ctx: Context, rv: RemoteViews, viewId: Int) {
+                  val b = custom(ctx)
+                  if (b != null) rv.setImageViewBitmap(viewId, b) else rv.setImageViewResource(viewId, pick())
               }
           }
           XEOF
@@ -2565,13 +2830,19 @@ jobs:
           cat > 'app/src/main/java/com/example/pary/MainActivity.kt' <<'XEOF'
           package com.example.pary
 
+          import android.Manifest
           import android.app.Activity
           import android.app.AlertDialog
+          import android.app.DatePickerDialog
           import android.appwidget.AppWidgetManager
           import android.content.ComponentName
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
+          import android.provider.Settings
           import android.text.InputType
           import android.view.LayoutInflater
           import android.view.MotionEvent
@@ -2632,6 +2903,10 @@ jobs:
                   setContentView(R.layout.activity_main)
                   findViewById<ImageView>(R.id.bg).setImageResource(Backgrounds.pick())
                   findViewById<View>(R.id.btnAdd).setOnClickListener { addWidget() }
+                  findViewById<View>(R.id.btnNotify).setOnClickListener { toggleNotify() }
+                  findViewById<View>(R.id.btnHolidays).setOnClickListener { showHolidays() }
+                  findViewById<View>(R.id.btnCity).setOnClickListener { askCity() }
+                  findViewById<View>(R.id.btnTheme).setOnClickListener { showTheme() }
                   findViewById<View>(R.id.btnName).setOnClickListener { saveName() }
                   findViewById<View>(R.id.btnNum).setOnClickListener { setWeek(true) }
                   findViewById<View>(R.id.btnDen).setOnClickListener { setWeek(false) }
@@ -2652,7 +2927,222 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
+                  Notifier.reschedule(this)
                   render()
+              }
+
+              // ----- уведомление за 10 минут до пары -----
+              private val REQ_NOTIFY = 501
+
+              private fun toggleNotify() {
+                  if (Notifier.enabled(this)) {
+                      Notifier.setEnabled(this, false)
+                      render()
+                      return
+                  }
+                  if (!Notifier.hasPermission(this)) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
+                      return
+                  }
+                  enableNotify()
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode != REQ_NOTIFY) return
+                  if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                      enableNotify()
+                  } else {
+                      Toast.makeText(
+                          this, "Без разрешения уведомления не придут. Включи их в настройках приложения.", Toast.LENGTH_LONG
+                      ).show()
+                  }
+              }
+
+              private fun enableNotify() {
+                  Notifier.setEnabled(this, true)
+                  render()
+                  // Без «Будильников и напоминаний» Android может опаздывать с уведомлением на пару минут
+                  if (!Notifier.canBeExact(this)) {
+                      AlertDialog.Builder(this, ClassEditor.THEME)
+                          .setTitle("Чтобы приходило ровно за 10 минут")
+                          .setMessage("Разреши приложению «Будильники и напоминания». Без этого уведомление может опаздывать на пару минут.")
+                          .setPositiveButton("Открыть настройки") { _, _ ->
+                              try {
+                                  startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                              } catch (e: Exception) {
+                                  Toast.makeText(this, "Не удалось открыть настройки", Toast.LENGTH_SHORT).show()
+                              }
+                          }
+                          .setNegativeButton("Не надо", null)
+                          .show()
+                  }
+              }
+
+              // ----- город для погоды -----
+              private fun askCity() {
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+                  et.isSingleLine = true
+                  et.setText(Weather.city(this))
+                  et.setSelection(et.text.length)
+                  et.setTextColor(Color.WHITE)
+                  val box = LinearLayout(this)
+                  box.setPadding(dp(20), dp(8), dp(20), 0)
+                  box.addView(et, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                  AlertDialog.Builder(this, ClassEditor.THEME)
+                      .setTitle("Город для погоды")
+                      .setView(box)
+                      .setPositiveButton("Найти") { _, _ -> findCity(et.text.toString().trim()) }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              private fun findCity(q: String) {
+                  if (q.isEmpty()) return
+                  Toast.makeText(this, "Ищу…", Toast.LENGTH_SHORT).show()
+                  Thread {
+                      val list = Weather.search(q)
+                      runOnUiThread {
+                          when {
+                              list.isEmpty() ->
+                                  Toast.makeText(this, "Город не найден (проверь название и интернет)", Toast.LENGTH_LONG).show()
+                              list.size == 1 -> pickCity(list[0])
+                              else -> AlertDialog.Builder(this, ClassEditor.THEME)
+                                  .setTitle("Какой именно?")
+                                  .setItems(list.map { it.label }.toTypedArray()) { _, i -> pickCity(list[i]) }
+                                  .setNegativeButton("Отмена", null)
+                                  .show()
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun pickCity(p: Weather.Place) {
+                  Weather.savePlace(this, p)
+                  render()
+                  Thread {
+                      Weather.refresh(this)
+                      runOnUiThread {
+                          Widgets.refreshAll(this)
+                          render()
+                      }
+                  }.start()
+              }
+
+              // ----- тема виджета: своё фото и время суток -----
+              private val REQ_PHOTO = 601
+
+              private fun themeChanged() {
+                  Widgets.refreshAll(this)
+                  render()
+              }
+
+              private fun pickPhoto() {
+                  val i = Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE)
+                  try {
+                      startActivityForResult(Intent.createChooser(i, "Фото для фона виджета"), REQ_PHOTO)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Не нашёл приложение для выбора фото", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != REQ_PHOTO || resultCode != RESULT_OK) return
+                  val u = data?.data ?: return
+                  Toast.makeText(this, "Обрабатываю фото…", Toast.LENGTH_SHORT).show()
+                  Thread {
+                      val ok = Backgrounds.setCustom(this, u)
+                      runOnUiThread {
+                          if (ok) {
+                              themeChanged()
+                              showTheme()
+                          } else {
+                              Toast.makeText(this, "Не удалось открыть это фото", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun showTheme() {
+                  val on = Backgrounds.customOn(this)
+                  val labels = ArrayList<String>()
+                  val acts = ArrayList<() -> Unit>()
+                  labels.add(if (on) "🖼  Заменить фото…" else "🖼  Выбрать своё фото…")
+                  acts.add { pickPhoto() }
+                  if (on) {
+                      labels.add("🌗  Время суток (утро, день, вечер, ночь): " + (if (Backgrounds.todOn(this)) "вкл ✓" else "выкл"))
+                      acts.add {
+                          Backgrounds.setTod(this, !Backgrounds.todOn(this))
+                          themeChanged()
+                          showTheme()
+                      }
+                      labels.add("↩  Вернуть стандартный фон")
+                      acts.add {
+                          Backgrounds.clearCustom(this)
+                          themeChanged()
+                      }
+                  }
+                  AlertDialog.Builder(this, ClassEditor.THEME)
+                      .setTitle("Тема виджета")
+                      .setItems(labels.toTypedArray()) { _, i -> acts[i]() }
+                      .setNegativeButton("Закрыть", null)
+                      .show()
+              }
+
+              // ----- каникулы и праздники -----
+              private fun holidaysChanged() {
+                  Widgets.refreshAll(this)
+                  Notifier.reschedule(this)
+                  render()
+              }
+
+              private fun showHolidays() {
+                  val labels = ArrayList<String>()
+                  val acts = ArrayList<() -> Unit>()
+                  labels.add("Праздники РФ: " + (if (Holidays.ruEnabled()) "учитываются ✓" else "не учитываются"))
+                  acts.add {
+                      Holidays.setRu(this, !Holidays.ruEnabled())
+                      holidaysChanged()
+                      showHolidays()
+                  }
+                  for ((i, r) in Holidays.ranges().withIndex()) {
+                      labels.add("✕  " + r.name + ": " + shortDate(r.from) + (if (r.to != r.from) " – " + shortDate(r.to) else ""))
+                      acts.add {
+                          Holidays.remove(this, i)
+                          holidaysChanged()
+                          showHolidays()
+                      }
+                  }
+                  labels.add("＋  Добавить каникулы или выходные…")
+                  acts.add { addVacation() }
+                  AlertDialog.Builder(this, ClassEditor.THEME)
+                      .setTitle("Каникулы и праздники")
+                      .setItems(labels.toTypedArray()) { _, i -> acts[i]() }
+                      .setNegativeButton("Закрыть", null)
+                      .show()
+              }
+
+              private fun addVacation() {
+                  pickDate("Первый день каникул", LocalDate.now()) { from ->
+                      pickDate("Последний день каникул", from) { to0 ->
+                          val to = if (to0.isBefore(from)) from else to0
+                          Holidays.add(this, from, to, "Каникулы")
+                          holidaysChanged()
+                          showHolidays()
+                      }
+                  }
+              }
+
+              private fun pickDate(title: String, init: LocalDate, done: (LocalDate) -> Unit) {
+                  val dlg = DatePickerDialog(
+                      this, ClassEditor.THEME,
+                      { _, y, m, d -> done(LocalDate.of(y, m + 1, d)) },
+                      init.year, init.monthValue - 1, init.dayOfMonth
+                  )
+                  dlg.setTitle(title)
+                  dlg.show()
               }
 
               // Листать дни стрелками ‹ ›
@@ -2675,7 +3165,8 @@ jobs:
                       else -> shortDate(d.day)
                   }
                   val pre = if (viewDay == null && !d.isToday) "ближайший день · " else ""
-                  return (pre + name + " · " + week).uppercase()
+                  val hol = Holidays.reason(d.day)
+                  return (pre + name + " · " + (if (hol != null) "$hol · пар нет" else week)).uppercase()
               }
 
               // Что-то изменилось (замена, правка, удаление): обновить виджеты и экран
@@ -2789,17 +3280,36 @@ jobs:
                   et.requestFocus()
               }
 
+              private class WidgetChoice(val title: String, val desc: String, val cls: Class<*>)
+
+              private val CHOICES by lazy {
+                  listOf(
+                      WidgetChoice("Главный", "время, погода и пары, тап переключает экраны · 4×3", PairsWidget::class.java),
+                      WidgetChoice("Следующая пара", "маленький: только текущая или ближайшая пара · 2×2", NextWidget::class.java),
+                      WidgetChoice("Погода и время", "маленький: часы, дата и погода · 2×2", WeatherWidget::class.java),
+                      WidgetChoice("Неделя", "таблица Пн–Сб, как на бумажном расписании · 4×4", WeekWidget::class.java)
+                  )
+              }
+
+              // «Добавить виджет»: сначала выбор из нескольких
               private fun addWidget() {
                   val m = AppWidgetManager.getInstance(this)
-                  if (m.isRequestPinAppWidgetSupported) {
-                      m.requestPinAppWidget(ComponentName(this, PairsWidget::class.java), null, null)
-                  } else {
+                  if (!m.isRequestPinAppWidgetSupported) {
                       Toast.makeText(
                           this,
                           "Удерживайте пустое место на экране → Виджеты → Мои пары",
                           Toast.LENGTH_LONG
                       ).show()
+                      return
                   }
+                  val labels = CHOICES.map { it.title + "\n" + it.desc }.toTypedArray()
+                  AlertDialog.Builder(this, ClassEditor.THEME)
+                      .setTitle("Какой виджет добавить?")
+                      .setItems(labels) { _, i ->
+                          m.requestPinAppWidget(ComponentName(this, CHOICES[i].cls), null, null)
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
               }
 
               private fun render() {
@@ -2825,19 +3335,24 @@ jobs:
 
                   // текущая / ближайшая пара
                   val st = stateAt(now)
+                  val offToday = Holidays.reason(today)
                   val shown: Cls?
                   val label: String
                   when {
                       st.current != null -> { shown = st.current; label = "СЕЙЧАС ИДЁТ" }
                       st.next != null -> { shown = st.next; label = "СЛЕДУЮЩАЯ ПАРА" }
-                      st.later != null -> { shown = st.later; label = "БЛИЖАЙШАЯ ПАРА" }
-                      else -> { shown = null; label = "ПАР НЕТ" }
+                      st.later != null -> {
+                          shown = st.later
+                          label = if (offToday != null) (offToday + " · пар нет").uppercase() else "БЛИЖАЙШАЯ ПАРА"
+                      }
+                      else -> { shown = null; label = (if (offToday != null) "$offToday · пар нет" else "Пар нет").uppercase() }
                   }
                   findViewById<TextView>(R.id.lbl).text = label
                   val card = findViewById<View>(R.id.card)
                   if (shown != null) {
                       card.visibility = View.VISIBLE
-                      findViewById<TextView>(R.id.tTime).text = shown.start + " – " + shown.end
+                      val dayPre = if (st.current == null && st.next == null && st.laterDate != null) Pages.dayName(st.laterDate, today) + " · " else ""
+                      findViewById<TextView>(R.id.tTime).text = dayPre + shown.start + " – " + shown.end
                       findViewById<TextView>(R.id.tTitle).text = shown.title
                       findViewById<TextView>(R.id.tRoom).text = shown.room + (if (shown.moved) " · замена" else "")
                   } else {
@@ -2851,7 +3366,8 @@ jobs:
                   list.removeAllViews()
                   if (d.list.isEmpty()) {
                       val t = TextView(this)
-                      t.text = "Свободный день"
+                      val hol = Holidays.reason(d.day)
+                      t.text = if (hol != null) "Пар нет · $hol" else "Свободный день"
                       t.setTextColor(cSub)
                       t.textSize = 15f
                       list.addView(t)
@@ -2877,13 +3393,26 @@ jobs:
                   }
 
                   // кнопка и подсказка
-                  val has = AppWidgetManager.getInstance(this)
-                      .getAppWidgetIds(ComponentName(this, PairsWidget::class.java)).isNotEmpty()
+                  val has = Widgets.anyInstalled(this)
                   findViewById<TextView>(R.id.btnAdd).text = if (has) "Добавить ещё один виджет" else "Добавить виджет на экран"
                   findViewById<TextView>(R.id.hint).text =
                       if (has) "Виджет уже на экране. Тап по нему переключает главный экран и список пар. Тап по приветствию — сменить имя. Тап по паре в списке — замена на день, правка, удаление."
                       else "Нажми кнопку и подтверди — виджет появится на рабочем столе."
                   findViewById<TextView>(R.id.hint).append("\n\n← Свайп влево: загрузить расписание из txt-файла")
+
+                  findViewById<TextView>(R.id.btnCity).text = "📍  Город для погоды: " + Weather.city(this)
+                  findViewById<TextView>(R.id.btnTheme).text = "🎨  Тема виджета: " +
+                      (if (Backgrounds.customOn(this)) "своё фото" + (if (Backgrounds.todOn(this)) ", время суток" else "")
+                      else "стандартная")
+
+                  // уведомление за 10 минут
+                  val nOn = Notifier.enabled(this) && Notifier.hasPermission(this)
+                  findViewById<TextView>(R.id.btnNotify).apply {
+                      text = if (nOn) "🔔  Уведомление за 10 минут: вкл"
+                      else if (Notifier.enabled(this@MainActivity)) "🔕  Уведомление за 10 минут: нет разрешения"
+                      else "🔕  Уведомление за 10 минут: выкл"
+                      setBackgroundResource(if (nOn) R.drawable.row_current else R.drawable.row_card)
+                  }
 
                   // какая неделя идёт сейчас (тап по другой — исправить)
                   val num = isNumerator(today)
@@ -3117,6 +3646,66 @@ jobs:
                           android:textStyle="bold" />
 
                       <TextView
+                          android:id="@+id/btnNotify"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:background="@drawable/row_card"
+                          android:clickable="true"
+                          android:focusable="true"
+                          android:gravity="center"
+                          android:minHeight="52dp"
+                          android:paddingHorizontal="12dp"
+                          android:textColor="#FFFFFF"
+                          android:textSize="15sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/btnCity"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:background="@drawable/row_card"
+                          android:clickable="true"
+                          android:focusable="true"
+                          android:gravity="center"
+                          android:minHeight="52dp"
+                          android:paddingHorizontal="12dp"
+                          android:textColor="#FFFFFF"
+                          android:textSize="15sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/btnTheme"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:background="@drawable/row_card"
+                          android:clickable="true"
+                          android:focusable="true"
+                          android:gravity="center"
+                          android:minHeight="52dp"
+                          android:paddingHorizontal="12dp"
+                          android:textColor="#FFFFFF"
+                          android:textSize="15sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/btnHolidays"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:background="@drawable/row_card"
+                          android:clickable="true"
+                          android:focusable="true"
+                          android:gravity="center"
+                          android:minHeight="52dp"
+                          android:text="Каникулы и праздники"
+                          android:textColor="#FFFFFF"
+                          android:textSize="15sp"
+                          android:textStyle="bold" />
+
+                      <TextView
                           android:id="@+id/btnAdd"
                           android:layout_width="match_parent"
                           android:layout_height="wrap_content"
@@ -3336,6 +3925,8 @@ jobs:
                   super.onCreate()
                   ScheduleStore.load(this)
                   Overrides.load(this)
+                  Holidays.load(this)
+                  Notifier.ensureChannel(this)
               }
           }
           XEOF
@@ -4252,7 +4843,7 @@ jobs:
           class NextWidget : SimpleWidget() {
               override fun build(ctx: Context): RemoteViews {
                   val rv = RemoteViews(ctx.packageName, R.layout.widget_next)
-                  rv.setImageViewResource(R.id.bgImage, Backgrounds.pick())
+                  Backgrounds.applyRv(ctx, rv, R.id.bgImage)
                   val now = LocalDateTime.now()
                   val today = now.toLocalDate()
                   val st = stateAt(now)
@@ -4261,7 +4852,7 @@ jobs:
                   val lt = st.later
                   val ld = st.laterDate
 
-                  var label = "ПАР НЕТ"
+                  var label = (Holidays.reason(today)?.let { "$it · пар нет" } ?: "Пар нет").uppercase()
                   var title = "Ближайших пар нет"
                   var time = ""
                   var room = ""
@@ -4276,9 +4867,15 @@ jobs:
                       time = nx.start + " – " + nx.end
                       room = nx.room + (if (nx.moved) " · замена" else "")
                   } else if (lt != null && ld != null) {
-                      label = (Pages.dayName(ld, today) + " · первая пара").uppercase()
+                      val off = Holidays.reason(today)
+                      if (off != null) {
+                          label = (off + " · пар нет").uppercase()
+                          time = Pages.dayName(ld, today) + " · " + lt.start + " – " + lt.end
+                      } else {
+                          label = (Pages.dayName(ld, today) + " · первая пара").uppercase()
+                          time = lt.start + " – " + lt.end
+                      }
                       title = shortTitle(lt.title)
-                      time = lt.start + " – " + lt.end
                       room = lt.room + (if (lt.moved) " · замена" else "")
                   }
                   rv.setTextViewText(R.id.lbl, label)
@@ -4375,7 +4972,7 @@ jobs:
 
               override fun build(ctx: Context): RemoteViews {
                   val rv = RemoteViews(ctx.packageName, R.layout.widget_weather)
-                  rv.setImageViewResource(R.id.bgImage, Backgrounds.pick())
+                  Backgrounds.applyRv(ctx, rv, R.id.bgImage)
                   Pages.weatherInto(ctx, rv)
                   rv.setOnClickPendingIntent(R.id.page, Widgets.openApp(ctx))
                   return rv
@@ -4454,7 +5051,7 @@ jobs:
 
               override fun build(ctx: Context): RemoteViews {
                   val rv = RemoteViews(ctx.packageName, R.layout.widget_week)
-                  rv.setImageViewResource(R.id.bgImage, Backgrounds.pick())
+                  Backgrounds.applyRv(ctx, rv, R.id.bgImage)
                   val now = LocalDateTime.now()
                   val today = now.toLocalDate()
                   val cm = now.hour * 60 + now.minute
@@ -4482,7 +5079,7 @@ jobs:
                       val isT = days[c] == today
                       rv.setTextViewText(hid, DOW[c] + "\n" + days[c].dayOfMonth)
                       rv.setInt(hid, "setBackgroundResource", if (isT) R.drawable.cell_now else 0)
-                      rv.setTextColor(hid, if (isT) C_MAIN else C_SUB)
+                      rv.setTextColor(hid, if (isT) C_MAIN else if (Holidays.reason(days[c]) != null) C_DIM else C_SUB)
                   }
 
                   for (r in 0..6) {
@@ -4543,7 +5140,7 @@ jobs:
                   for (c in OTHERS) ctx.sendBroadcast(Intent(ctx, c).setAction(PairsWidget.ACTION_REFRESH))
               }
 
-              private fun anyInstalled(ctx: Context): Boolean {
+              fun anyInstalled(ctx: Context): Boolean {
                   val m = AppWidgetManager.getInstance(ctx)
                   return ALL.any { m.getAppWidgetIds(ComponentName(ctx, it)).isNotEmpty() }
               }
@@ -5897,8 +6494,315 @@ jobs:
               android:resizeMode="horizontal|vertical"
               android:widgetCategory="home_screen" />
           XEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Holidays.kt')"
+          cat > 'app/src/main/java/com/example/pary/Holidays.kt' <<'XEOF'
+          package com.example.pary
+
+          import android.content.Context
+          import java.time.LocalDate
+
+          // Праздники и каникулы: в эти дни пар нет, расписание не показывается.
+          //  • праздники РФ — встроены (на 2027 год по постановлению правительства № 1187 с переносами,
+          //    для остальных лет — только основные даты без переносов);
+          //  • каникулы и свои выходные — добавляются в приложении («Каникулы и праздники»).
+          object Holidays {
+              private const val PREFS = "holidays"
+
+              class Range(val from: LocalDate, val to: LocalDate, val name: String)
+
+              private fun r(y1: Int, m1: Int, d1: Int, y2: Int, m2: Int, d2: Int, name: String) =
+                  Range(LocalDate.of(y1, m1, d1), LocalDate.of(y2, m2, d2), name)
+
+              // Нерабочие дни РФ, известные точно
+              private val RU = listOf(
+                  r(2026, 12, 31, 2027, 1, 10, "Новогодние праздники"),
+                  r(2027, 2, 21, 2027, 2, 23, "День защитника Отечества"),
+                  r(2027, 3, 6, 2027, 3, 8, "Международный женский день"),
+                  r(2027, 5, 1, 2027, 5, 3, "Праздник Весны и Труда"),
+                  r(2027, 5, 8, 2027, 5, 10, "День Победы"),
+                  r(2027, 6, 12, 2027, 6, 14, "День России"),
+                  r(2027, 11, 4, 2027, 11, 7, "День народного единства"),
+                  r(2027, 12, 31, 2027, 12, 31, "Выходной день")
+              )
+
+              // Для остальных лет: (месяц, с, по, название)
+              private val FIXED = listOf(
+                  arrayOf<Any>(1, 1, 8, "Новогодние праздники"),
+                  arrayOf<Any>(2, 23, 23, "День защитника Отечества"),
+                  arrayOf<Any>(3, 8, 8, "Международный женский день"),
+                  arrayOf<Any>(5, 1, 1, "Праздник Весны и Труда"),
+                  arrayOf<Any>(5, 9, 9, "День Победы"),
+                  arrayOf<Any>(6, 12, 12, "День России"),
+                  arrayOf<Any>(11, 4, 4, "День народного единства")
+              )
+
+              @Volatile private var mine: List<Range> = emptyList()
+              @Volatile private var ruOn: Boolean = true
+
+              fun load(ctx: Context) {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  ruOn = p.getBoolean("ru", true)
+                  val min = LocalDate.now().toEpochDay() - 1 // закончившиеся каникулы выбрасываем
+                  val out = ArrayList<Range>()
+                  for (line in (p.getString("list", "") ?: "").split("\n")) {
+                      val f = line.split("|")
+                      if (f.size < 3) continue
+                      val a = f[0].toLongOrNull() ?: continue
+                      val b = f[1].toLongOrNull() ?: continue
+                      if (b < min) continue
+                      out.add(Range(LocalDate.ofEpochDay(a), LocalDate.ofEpochDay(b), f[2]))
+                  }
+                  mine = out.sortedBy { it.from }
+              }
+
+              private fun save(ctx: Context) {
+                  val s = mine.joinToString("\n") { it.from.toEpochDay().toString() + "|" + it.to.toEpochDay() + "|" + it.name }
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("list", s).putBoolean("ru", ruOn).apply()
+              }
+
+              fun ranges(): List<Range> = mine
+
+              fun ruEnabled(): Boolean = ruOn
+
+              fun setRu(ctx: Context, v: Boolean) {
+                  ruOn = v
+                  save(ctx)
+              }
+
+              fun add(ctx: Context, from: LocalDate, to: LocalDate, name: String) {
+                  mine = (mine + Range(from, to, name.replace("|", "/"))).sortedBy { it.from }
+                  save(ctx)
+              }
+
+              fun remove(ctx: Context, index: Int) {
+                  mine = mine.filterIndexed { i, _ -> i != index }
+                  save(ctx)
+              }
+
+              private fun ruReason(d: LocalDate): String? {
+                  for (x in RU) if (!d.isBefore(x.from) && !d.isAfter(x.to)) return x.name
+                  if (d.year == 2027) return null // для 2027 года список полный
+                  for (f in FIXED) {
+                      val m = f[0] as Int
+                      if (d.monthValue == m && d.dayOfMonth >= (f[1] as Int) && d.dayOfMonth <= (f[2] as Int)) return f[3] as String
+                  }
+                  return null
+              }
+
+              // Почему в этот день нет пар (праздник или каникулы), либо null — день обычный
+              fun reason(d: LocalDate): String? {
+                  for (x in mine) if (!d.isBefore(x.from) && !d.isAfter(x.to)) return x.name
+                  return if (ruOn) ruReason(d) else null
+              }
+          }
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/pary/Notifier.kt')"
+          cat > 'app/src/main/java/com/example/pary/Notifier.kt' <<'XEOF'
+          package com.example.pary
+
+          import android.Manifest
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import java.time.LocalDate
+          import java.time.LocalDateTime
+          import java.time.ZoneId
+
+          // Уведомление за 10 минут до пары: «Через 10 минут: Базы данных, А309».
+          // По умолчанию выключено, включается в приложении.
+          object Notifier {
+              const val ACTION_FIRE = "com.example.pary.NOTIFY"
+              const val LEAD_MIN = 10
+              private const val CHANNEL = "pairs"
+              private const val PREFS = "settings"
+              private const val NOTE_ID = 1001
+
+              fun enabled(ctx: Context): Boolean =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("notify", false)
+
+              fun setEnabled(ctx: Context, v: Boolean) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("notify", v).apply()
+                  reschedule(ctx)
+              }
+
+              // На Android 13+ нужно разрешение на уведомления
+              fun hasPermission(ctx: Context): Boolean =
+                  Build.VERSION.SDK_INT < 33 ||
+                      ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+              fun canBeExact(ctx: Context): Boolean =
+                  Build.VERSION.SDK_INT < 31 || ctx.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+
+              private fun pending(ctx: Context, epochDay: Long, start: String): PendingIntent {
+                  val i = Intent(ctx, NotifyReceiver::class.java).setAction(ACTION_FIRE)
+                      .putExtra("day", epochDay).putExtra("start", start)
+                  return PendingIntent.getBroadcast(
+                      ctx, 77, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+              }
+
+              private fun setAlarm(am: AlarmManager, ms: Long, pi: PendingIntent) {
+                  try {
+                      if (canExactNow(am)) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, ms, pi)
+                      else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, ms, pi)
+                  } catch (e: SecurityException) {
+                      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, ms, pi)
+                  }
+              }
+
+              private fun canExactNow(am: AlarmManager): Boolean =
+                  Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+
+              // Ставит один будильник — на ближайшую пару, до которой ещё больше 10 минут.
+              // Вызывается при любом изменении: расписание, замены, каникулы, перезагрузка.
+              fun reschedule(ctx: Context) {
+                  val am = ctx.getSystemService(AlarmManager::class.java)
+                  val none = pending(ctx, 0L, "")
+                  if (!enabled(ctx)) {
+                      am.cancel(none)
+                      return
+                  }
+                  val now = LocalDateTime.now()
+                  val today = now.toLocalDate()
+                  for (k in 0..LOOKAHEAD) {
+                      val d = today.plusDays(k.toLong())
+                      for (c in classesFor(d)) {
+                          if (c.cancelled) continue
+                          val at = d.atTime(c.startMin / 60, c.startMin % 60).minusMinutes(LEAD_MIN.toLong())
+                          if (at.isAfter(now)) {
+                              val ms = at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                              setAlarm(am, ms, pending(ctx, d.toEpochDay(), c.start))
+                              return
+                          }
+                      }
+                  }
+                  am.cancel(none)
+              }
+
+              fun ensureChannel(ctx: Context) {
+                  val ch = NotificationChannel(CHANNEL, "Уведомления о парах", NotificationManager.IMPORTANCE_HIGH)
+                  ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+              }
+
+              // Сработал будильник
+              fun fire(ctx: Context, intent: Intent) {
+                  val e = intent.getLongExtra("day", -1L)
+                  val start = intent.getStringExtra("start") ?: ""
+                  if (enabled(ctx) && e >= 0 && start.isNotEmpty()) {
+                      val d = LocalDate.ofEpochDay(e)
+                      val c = classesFor(d).firstOrNull { it.start == start && !it.cancelled }
+                      // пара могла быть отменена или удалена; и не показываем «просроченное» уведомление
+                      if (c != null && LocalDateTime.now().isBefore(d.atTime(c.startMin / 60, c.startMin % 60))) show(ctx, c, d)
+                  }
+                  reschedule(ctx)
+              }
+
+              private fun show(ctx: Context, c: Cls, d: LocalDate) {
+                  if (!hasPermission(ctx)) return
+                  ensureChannel(ctx)
+                  val room = WeekWidget.roomShort(c.room).ifEmpty { c.room }
+                  val title = "Через $LEAD_MIN минут: " + shortTitle(c.title) + (if (room.isNotEmpty()) ", $room" else "")
+                  val text = c.start + " – " + c.end + (if (c.room.isNotEmpty()) " · " + c.room else "") +
+                      (if (c.moved) " · замена" else "")
+                  val open = PendingIntent.getActivity(
+                      ctx, 78, Intent(ctx, MainActivity::class.java),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val startMs = d.atTime(c.startMin / 60, c.startMin % 60)
+                      .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                  val n = Notification.Builder(ctx, CHANNEL)
+                      .setSmallIcon(R.drawable.ic_notify)
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setContentIntent(open)
+                      .setCategory(Notification.CATEGORY_REMINDER)
+                      .setAutoCancel(true)
+                      .setShowWhen(true)
+                      .setWhen(startMs)
+                      .setTimeoutAfter(LEAD_MIN * 60_000L) // к началу пары уведомление исчезает само
+                      .build()
+                  ctx.getSystemService(NotificationManager::class.java).notify(NOTE_ID, n)
+              }
+          }
+
+          class NotifyReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  when (intent.action) {
+                      Notifier.ACTION_FIRE -> Notifier.fire(ctx, intent)
+                      // после перезагрузки или обновления приложения будильники сбрасываются
+                      Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                          Notifier.reschedule(ctx)
+                          Widgets.refreshAll(ctx)
+                      }
+                  }
+              }
+          }
+          XEOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_notify.xml')"
+          cat > 'app/src/main/res/drawable/ic_notify.xml' <<'XEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.9,2 2,2zM18,16v-5c0,-3.07 -1.63,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.64,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z" />
+          </vector>
+          XEOF
+          mkdir -p "$(dirname 'app/pary.keystore.b64')"
+          cat > 'app/pary.keystore.b64' <<'XEOF'
+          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
+          /pHCm7nmtLXyEKMnCTXYzw==
+          XEOF
+          base64 -d app/pary.keystore.b64 > app/pary.keystore
       - name: Build
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon -PvCode=${{ github.run_number }}
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
