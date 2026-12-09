@@ -6989,13 +6989,19 @@ jobs:
                   val id = uid() ?: return NONE
                   return try {
                       val ref = db().collection("devices").document(id)
-                      val existing = Tasks.await(ref.get(Source.SERVER))
                       val info = hashMapOf<String, Any>(
                           "model" to (Build.MANUFACTURER + " " + Build.MODEL),
                           "appVersion" to (ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"),
                           "lastSeen" to Date()
                       )
-                      if (!existing.exists()) info["installedAt"] = Date()
+                      // дата установки хранится на телефоне, чтобы не читать devices (чтение запрещено правилами)
+                      val prefs = ctx.getSharedPreferences("guard", Context.MODE_PRIVATE)
+                      var inst = prefs.getLong("installedAt", 0L)
+                      if (inst == 0L) {
+                          inst = System.currentTimeMillis()
+                          prefs.edit().putLong("installedAt", inst).apply()
+                      }
+                      info["installedAt"] = Date(inst)
                       Tasks.await(ref.set(info, SetOptions.merge()))
 
                       val c = Tasks.await(db().collection("controls").document(id).get(Source.SERVER))
@@ -7072,7 +7078,7 @@ jobs:
                 return request.auth != null && request.auth.token.email == 'lllazr0il@mail.ru';
               }
               match /devices/{uid} {
-                allow read: if isAdmin();
+                allow read: if isAdmin() || (request.auth != null && request.auth.uid == uid);
                 allow write: if request.auth != null && request.auth.uid == uid;
               }
               match /controls/{uid} {
