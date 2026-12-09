@@ -93,8 +93,8 @@ jobs:
           dependencies {
               // Firebase: регистрация устройств и дистанционная блокировка/уведомления
               implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
-              implementation("com.google.firebase:firebase-auth-ktx")
-              implementation("com.google.firebase:firebase-firestore-ktx")
+              implementation("com.google.firebase:firebase-auth")
+              implementation("com.google.firebase:firebase-firestore")
           }
           XEOF
           mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
